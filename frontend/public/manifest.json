@@ -1,0 +1,16 @@
+{
+  "name": "Clash99 — P2P Web3 Arena",
+  "short_name": "Clash99",
+  "description": "Zero-Bankroll, Provably Fair, Unbannable Decentralized Betting Arena",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0B0E14",
+  "theme_color": "#00E701",
+  "icons": [
+    {
+      "src": "/favicon.ico",
+      "sizes": "64x64 32x32 24x24 16x16",
+      "type": "image/x-icon"
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "name": "clash99-contracts",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Clash99 Smart Contract Suite: Zero-Bankroll P2P Escrows & Stealth Treasury",
+  "scripts": {
+    "compile": "hardhat compile",
+    "test": "hardhat test",
+    "deploy": "hardhat run scripts/deploy.js",
+    "clean": "hardhat clean"
+  },
+  "devDependencies": {
+    "@nomicfoundation/hardhat-toolbox": "^5.0.0",
+    "@openzeppelin/contracts": "^5.0.2",
+    "@types/chai": "^4.3.20",
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^22.10.2",
+    "dotenv": "^16.4.5",
+    "hardhat": "^2.22.5",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.7.2"
+  }
+}

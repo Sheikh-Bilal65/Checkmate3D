@@ -1,0 +1,26 @@
+{
+  "name": "clash99-platform",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Clash99: Zero-Trace, Censorship-Immune Decentralized P2P Betting Arena",
+  "workspaces": [
+    "contracts",
+    "frontend"
+  ],
+  "scripts": {
+    "contracts:compile": "npm run compile --workspace=contracts",
+    "contracts:test": "npm run test --workspace=contracts",
+    "frontend:dev": "npm run dev --workspace=frontend",
+    "frontend:build": "npm run build --workspace=frontend"
+  },
+  "keywords": [
+    "p2p-betting",
+    "web3",
+    "telegram-mini-app",
+    "provably-fair",
+    "solidity",
+    "nextjs"
+  ],
+  "author": "Clash99 Team",
+  "license": "MIT"
+}
