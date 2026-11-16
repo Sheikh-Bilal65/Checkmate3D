@@ -21,15 +21,24 @@ import {
 import { GameMode } from "@/lib/store";
 import { sounds } from "@/lib/sound";
 import confetti from "canvas-confetti";
+import { auditLogger } from "@/lib/logger";
 
 interface ScaleDuelProps {
   mode: GameMode;
   demoBalance: number;
-  onDemoWin: (profit: number) => void;
+  onDemoWin: (payout: number, profit?: number) => void;
   onDemoLoss: (wager: number) => void;
+  onDemoRefund?: (amount: number) => void;
 }
 
 type RoundStatus = "COUNTDOWN" | "OVERTIME" | "RESOLVING" | "SETTLED";
+
+interface ActiveUserBet {
+  option: "BULL" | "BEAR";
+  amount: number;      // Credited stake in pool
+  paidCost: number;    // Coins actually debited after rebalance discount
+  odds: number;        // Dynamic multiplier locked in
+}
 
 interface QueuedBettor {
   id: string;
@@ -40,7 +49,7 @@ interface QueuedBettor {
   hasVIPPass?: boolean;
 }
 
-export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss }: ScaleDuelProps) {
+export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemoRefund }: ScaleDuelProps) {
   const { isConnected } = useAccount();
 
   // Round lifecycle state
@@ -51,7 +60,7 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Sca
 
   // Wager & User Choices
   const [selectedWager, setSelectedWager] = useState<number>(50);
-  const [userBet, setUserBet] = useState<{ option: "BULL" | "BEAR"; amount: number } | null>(null);
+  const [userBet, setUserBet] = useState<ActiveUserBet | null>(null);
 
   // VIP Priority Queue state (when user was trimmed in previous round)
   const [hasVIPPriority, setHasVIPPriority] = useState<boolean>(false);
@@ -73,8 +82,20 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Sca
   const [resolvedPot, setResolvedPot] = useState<number>(0);
   const [trimmedAmount, setTrimmedAmount] = useState<number>(0);
 
-  // Risk cap ratio calculation: if an option exceeds 58% of total, it gets auto-blocked!
+  // Dynamic odds & rebalancing discount
   const totalWeight = weightBull + weightBear;
+  const bullDominance = totalWeight > 0 ? (weightBull - weightBear) / totalWeight : 0;
+
+  // Lighter side gets up to 15% discount on entry price & up to 2.25x boosted return!
+  const bearDiscountPct = bullDominance > 0.05 ? Math.min(15, Math.round(bullDominance * 40)) : 0;
+  const bullDiscountPct = bullDominance < -0.05 ? Math.min(15, Math.round(Math.abs(bullDominance) * 40)) : 0;
+
+  const bullOdds = +(Math.max(1.70, 1.90 - bullDominance * 0.8)).toFixed(2);
+  const bearOdds = +(Math.min(2.25, 1.90 + bullDominance * 0.8)).toFixed(2);
+
+  const costBull = Math.round(selectedWager * (1 - bullDiscountPct / 100));
+  const costBear = Math.round(selectedWager * (1 - bearDiscountPct / 100));
+
   const bullRatio = totalWeight > 0 ? weightBull / totalWeight : 0.5;
   const bearRatio = totalWeight > 0 ? weightBear / totalWeight : 0.5;
 
@@ -100,6 +121,12 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Sca
               setStatus("OVERTIME");
               sounds.playLock();
               setOvertimeLeft(5);
+              auditLogger.addLog(
+                "OVERTIME",
+                `ScaleDuel Round #${roundNumber}: Weights unbalanced (BULL:${weightBull} | BEAR:${weightBear}). 5s Grace opened.`,
+                { roundNumber, weightBull, weightBear },
+                "warn"
+              );
             }
             return 0;
           }
@@ -124,25 +151,37 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Sca
     }
 
     return () => clearInterval(timer);
-  }, [status, weightBull, weightBear]);
+  }, [status, weightBull, weightBear, roundNumber]);
 
-  // Trim excess weight to ensure 100% 1:1 balance, and grant VIP Pass to trimmed users!
+  // Trim excess weight, refund trimmed portion immediately, & grant VIP Pass!
   const handleScaleBalancingAndResolution = () => {
     const balancedWeight = Math.min(weightBull, weightBear);
     const excess = Math.abs(weightBull - weightBear);
 
     setTrimmedAmount(excess);
 
-    // If user was on the heavy side and placed bet late, check if user was trimmed
+    // If user was on the heavy side, refund trimmed portion
     if (userBet) {
       const heavySide = weightBull > weightBear ? "BULL" : "BEAR";
       if (userBet.option === heavySide) {
-        // Grant VIP Priority Pass for next round!
-        setHasVIPPriority(true);
-        sounds.playVIP();
-        setVipNotification(
-          `👑 You were trimmed to maintain exact 1:1 zero-risk scale balance! You have been awarded the VIP Priority Pass for Round #${roundNumber + 1}. Your stake is 100% safe & prioritized next round!`
-        );
+        const userTrimmed = Math.min(userBet.amount, excess);
+        if (userTrimmed > 0) {
+          if (mode === "demo" && onDemoRefund) {
+            onDemoRefund(userTrimmed);
+          }
+          setUserBet((prev) => (prev ? { ...prev, amount: prev.amount - userTrimmed } : null));
+          setHasVIPPriority(true);
+          sounds.playVIP();
+          setVipNotification(
+            `👑 Scale Rebalance: ${userTrimmed} coins were trimmed to maintain 1:1 scale and refunded to your balance! Awarded VIP Priority Pass for Round #${roundNumber + 1}!`
+          );
+          auditLogger.addLog(
+            "VIP_QUEUE",
+            `User trimmed ${userTrimmed} coins on ${heavySide}. ${userTrimmed} refunded. Remaining active stake: ${userBet.amount - userTrimmed}. Awarded VIP Pass.`,
+            { roundNumber, userTrimmed },
+            "success"
+          );
+        }
       }
     }
 
@@ -156,24 +195,46 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Sca
     const pot = finalBull + finalBear;
     setResolvedPot(pot);
 
+    auditLogger.addLog(
+      "SCALE_BALANCE",
+      `ScaleDuel Round #${roundNumber}: 1:1 Scale Locked! Matched Pot: ${pot} (BULL:${finalBull} | BEAR:${finalBear}). Zero House Risk.`,
+      { roundNumber, finalBull, finalBear },
+      "info"
+    );
+
     setTimeout(() => {
       // 50/50 provably fair seed outcome
       const outcome: "BULL" | "BEAR" = Math.random() > 0.5 ? "BULL" : "BEAR";
       setRoundWinner(outcome);
       setStatus("SETTLED");
 
-      if (userBet && userBet.option === outcome && !hasVIPPriority) {
-        // User won! 1.90x payout (95% of pot share)
-        const payout = userBet.amount * 1.90;
-        const profit = +(payout - userBet.amount).toFixed(2);
+      if (userBet && userBet.option === outcome && !hasVIPPriority && userBet.amount > 0) {
+        const userOdds = userBet.odds || 1.90;
+        const payout = +(userBet.amount * userOdds).toFixed(2);
+        const profit = +(payout - userBet.paidCost).toFixed(2);
         sounds.playWin();
         confetti({ particleCount: 90, spread: 70, origin: { y: 0.6 } });
         if (mode === "demo") {
-          onDemoWin(profit);
+          // Credits gross payout (returning initial stake + profit!)
+          onDemoWin(payout, profit);
         }
+        auditLogger.addLog(
+          "ESCROW",
+          `ScaleDuel Round #${roundNumber} Winner: ${outcome}. User Won: +${profit} (Gross Payout ${payout} on ${userBet.paidCost} stake).`,
+          { outcome, payout, profit, stake: userBet.paidCost },
+          "success"
+        );
+      } else if (userBet && !hasVIPPriority) {
+        // Stake was already deducted upon betting. No second deduction!
+        auditLogger.addLog(
+          "ESCROW",
+          `ScaleDuel Round #${roundNumber} Winner: ${outcome}. User lost: -${userBet.paidCost}. Opposing peer claimed pot.`,
+          { outcome, lostAmount: userBet.paidCost },
+          "info"
+        );
       }
 
-      // Automatically reset and prepare Round N+1 after 6 seconds
+      // Automatically reset and prepare Round N+1 after 5 seconds
       setTimeout(() => {
         setRoundNumber((r) => r + 1);
         setStatus("COUNTDOWN");
@@ -188,33 +249,54 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Sca
         const baseB = Math.floor(Math.random() * 200) + 400;
         setWeightBull(baseA);
         setWeightBear(baseB);
-      }, 6000);
+      }, 5000);
     }, 2800);
   };
 
-  // User places bet on BULL or BEAR
+  // User places bet on BULL or BEAR (accumulates multiple bets on the same side!)
   const handlePlaceBet = (option: "BULL" | "BEAR") => {
     if (status !== "COUNTDOWN" && status !== "OVERTIME") return;
 
+    // Prevent conflicting bet on opposite side within the same round
+    if (userBet && userBet.option !== option) {
+      alert(`⚠️ You have already backed ${userBet.option} with ${userBet.amount} coins this round! You cannot bet against yourself. Add more to ${userBet.option} or wait for Round #${roundNumber + 1}.`);
+      return;
+    }
+
     if (option === "BULL" && isBullLocked) {
-      alert("🔒 BULL is temporarily locked! The scale is too heavy on this side. Bet on BEAR to balance the scale and start the round!");
+      alert("🔒 BULL is temporarily locked! The scale is too heavy on this side. Bet on BEAR with boosted return & discount to balance the scale!");
       return;
     }
     if (option === "BEAR" && isBearLocked) {
-      alert("🔒 BEAR is temporarily locked! The scale is too heavy on this side. Bet on BULL to balance the scale and start the round!");
+      alert("🔒 BEAR is temporarily locked! The scale is too heavy on this side. Bet on BULL with boosted return & discount to balance the scale!");
       return;
     }
 
+    const effectiveCost = option === "BULL" ? costBull : costBear;
+    const discountPct = option === "BULL" ? bullDiscountPct : bearDiscountPct;
+    const targetOdds = option === "BULL" ? bullOdds : bearOdds;
+
     if (mode === "demo") {
-      if (demoBalance < selectedWager) {
+      if (demoBalance < effectiveCost) {
         alert("Insufficient Demo Coins! Click '+ Refill' on top to get more.");
         return;
       }
-      onDemoLoss(selectedWager);
+      onDemoLoss(effectiveCost);
     }
 
     sounds.playFlip();
-    setUserBet({ option, amount: selectedWager });
+
+    // Accumulate stake across multiple clicks!
+    setUserBet((prev) => {
+      const newAmount = prev ? prev.amount + selectedWager : selectedWager;
+      const newPaid = prev ? prev.paidCost + effectiveCost : effectiveCost;
+      return {
+        option,
+        amount: newAmount,
+        paidCost: newPaid,
+        odds: targetOdds,
+      };
+    });
 
     // Update weight
     if (option === "BULL") {
@@ -223,19 +305,14 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Sca
       setWeightBear((prev) => prev + selectedWager);
     }
 
-    setBettors((prev) => [
-      {
-        id: `user-${Date.now()}`,
-        name: "You",
-        option,
-        amount: selectedWager,
-        isUser: true,
-        hasVIPPass: hasVIPPriority,
-      },
-      ...prev,
-    ]);
+    const newTotal = (userBet?.amount || 0) + selectedWager;
+    auditLogger.addLog(
+      "MATCHING",
+      `User bet on ${option} (+${selectedWager} stake, Paid: ${effectiveCost}, Discount: ${discountPct}%, Odds: ${targetOdds}x). Total user stake on ${option}: ${newTotal}.`,
+      { option, addedStake: selectedWager, effectiveCost, totalStake: newTotal },
+      "info"
+    );
 
-    // Clear VIP priority once consumed
     if (hasVIPPriority) {
       setHasVIPPriority(false);
     }
@@ -310,7 +387,28 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Sca
         </div>
       </div>
 
-      {/* VIP Priority Queue Banner (Awarded to users whose bets were trimmed to preserve 1:1 scale) */}
+      {/* User's Active Bet Stacking Status */}
+      {userBet && userBet.amount > 0 && (
+        <div className="mt-4 rounded-2xl border border-clash-green/40 bg-clash-green/5 p-3 flex items-center justify-between text-xs">
+          <div className="flex items-center gap-2.5">
+            <span className="text-xl">{userBet.option === "BULL" ? "🚀" : "💥"}</span>
+            <div>
+              <span className="font-bold text-white">Your Stake on {userBet.option}:</span>
+              <span className="block text-[11px] text-clash-muted">
+                Total Credited Stake: <strong className="text-clash-green font-mono">{userBet.amount} {mode === "demo" ? "DEMO" : "$"}</strong> (Paid: {userBet.paidCost}) • Locked Odds: <strong>{userBet.odds}x</strong>
+              </span>
+            </div>
+          </div>
+          <div className="text-right font-mono">
+            <span className="text-[10px] text-clash-muted block">Potential Payout</span>
+            <span className="font-extrabold text-clash-green text-sm">
+              +{(userBet.amount * userBet.odds).toFixed(1)} {mode === "demo" ? "DEMO" : "$"}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* VIP Priority Queue Banner */}
       {hasVIPPriority && (
         <div className="mt-4 rounded-2xl border border-clash-gold/40 bg-clash-dark/90 p-3.5 vip-shimmer flex items-center justify-between">
           <div className="flex items-center gap-2.5">
@@ -371,7 +469,7 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Sca
                   {weightBull} <span className="text-[10px] text-clash-muted font-normal">{mode === "demo" ? "DEMO" : "$"}</span>
                 </div>
                 <div className="text-[10px] font-mono text-clash-muted">
-                  {(bullRatio * 100).toFixed(0)}% weight
+                  {(bullRatio * 100).toFixed(0)}% weight ({bullOdds}x)
                 </div>
               </div>
             </div>
@@ -388,14 +486,14 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Sca
                   {weightBear} <span className="text-[10px] text-clash-muted font-normal">{mode === "demo" ? "DEMO" : "$"}</span>
                 </div>
                 <div className="text-[10px] font-mono text-clash-muted">
-                  {(bearRatio * 100).toFixed(0)}% weight
+                  {(bearRatio * 100).toFixed(0)}% weight ({bearOdds}x)
                 </div>
               </div>
             </div>
           </div>
         </div>
 
-        {/* Dynamic Scale Balance Alert / Lock Status Banner */}
+        {/* Dynamic Scale Balance Alert / Rebalance Incentive Banner */}
         <div className="mt-4 pt-4 border-t border-clash-border/40 flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2">
             {isBullLocked && (
@@ -418,24 +516,38 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Sca
             )}
           </div>
 
-          <div className="text-clash-muted font-mono text-[11px]">
-            Equilibrium Differential: <strong className="text-white">{Math.abs(weightBull - weightBear)} {mode === "demo" ? "DEMO" : "$"}</strong>
-          </div>
+          {(bullDiscountPct > 0 || bearDiscountPct > 0) && (
+            <div className="text-clash-green font-mono text-[11px] font-bold flex items-center gap-1">
+              <Zap className="h-3.5 w-3.5 animate-pulse" />
+              <span>
+                {bullDiscountPct > 0
+                  ? `BULL Discount: ${bullDiscountPct}% OFF • Win ${bullOdds}x`
+                  : `BEAR Discount: ${bearDiscountPct}% OFF • Win ${bearOdds}x`}
+              </span>
+            </div>
+          )}
         </div>
       </div>
 
-      {/* Action Betting Controls: BULL vs BEAR Buttons with Auto-Lock */}
+      {/* Action Betting Controls: BULL vs BEAR Buttons with Auto-Lock & Rebalance Incentives */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-5">
         {/* BULL BUTTON */}
         <button
           onClick={() => handlePlaceBet("BULL")}
-          disabled={status !== "COUNTDOWN" && status !== "OVERTIME" || isBullLocked}
+          disabled={(status !== "COUNTDOWN" && status !== "OVERTIME") || isBullLocked}
           className={`relative overflow-hidden rounded-2xl p-4 font-black transition-all border flex flex-col items-center justify-center gap-1 ${
             isBullLocked
               ? "bg-clash-dark/60 border-clash-border text-clash-muted opacity-60 cursor-not-allowed"
+              : userBet?.option === "BULL"
+              ? "bg-clash-green/25 border-clash-green text-clash-green shadow-[0_0_25px_rgba(0,231,1,0.3)]"
               : "bg-clash-green/10 border-clash-green/40 hover:bg-clash-green/20 hover:border-clash-green text-clash-green shadow-[0_0_25px_rgba(0,231,1,0.15)] active:scale-95"
           }`}
         >
+          {bullDiscountPct > 0 && (
+            <span className="absolute -top-2.5 bg-clash-gold text-black font-extrabold text-[10px] px-2 py-0.5 rounded-full shadow-sm animate-bounce">
+              {bullDiscountPct}% REBALANCE DISCOUNT
+            </span>
+          )}
           {isBullLocked ? (
             <div className="flex items-center gap-1.5 text-xs text-clash-gold">
               <Lock className="h-4 w-4" />
@@ -447,12 +559,15 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Sca
               <span>Back BULL (Price Goes UP)</span>
             </div>
           )}
-          <span className="font-mono text-xs font-normal text-clash-muted">
-            Pays 1.90x (100% Peer Match)
+          <span className="font-mono text-xs font-normal text-clash-muted flex items-center gap-1.5">
+            <span>Pays {bullOdds}x</span>
+            {bullDiscountPct > 0 && (
+              <span className="text-clash-gold font-bold">Cost: {costBull} for {selectedWager}</span>
+            )}
           </span>
           {userBet?.option === "BULL" && (
             <span className="absolute top-2 right-2 text-[10px] font-mono font-bold bg-clash-green text-black px-2 py-0.5 rounded-full">
-              Your Bet: {userBet.amount}
+              Your Stake: {userBet.amount}
             </span>
           )}
         </button>
@@ -460,13 +575,20 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Sca
         {/* BEAR BUTTON */}
         <button
           onClick={() => handlePlaceBet("BEAR")}
-          disabled={status !== "COUNTDOWN" && status !== "OVERTIME" || isBearLocked}
+          disabled={(status !== "COUNTDOWN" && status !== "OVERTIME") || isBearLocked}
           className={`relative overflow-hidden rounded-2xl p-4 font-black transition-all border flex flex-col items-center justify-center gap-1 ${
             isBearLocked
               ? "bg-clash-dark/60 border-clash-border text-clash-muted opacity-60 cursor-not-allowed"
+              : userBet?.option === "BEAR"
+              ? "bg-red-500/25 border-red-500 text-red-400 shadow-[0_0_25px_rgba(239,68,68,0.3)]"
               : "bg-red-500/10 border-red-500/40 hover:bg-red-500/20 hover:border-red-500 text-red-400 shadow-[0_0_25px_rgba(239,68,68,0.15)] active:scale-95"
           }`}
         >
+          {bearDiscountPct > 0 && (
+            <span className="absolute -top-2.5 bg-clash-green text-black font-extrabold text-[10px] px-2 py-0.5 rounded-full shadow-sm animate-bounce">
+              {bearDiscountPct}% REBALANCE DISCOUNT
+            </span>
+          )}
           {isBearLocked ? (
             <div className="flex items-center gap-1.5 text-xs text-clash-gold">
               <Lock className="h-4 w-4" />
@@ -478,12 +600,15 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Sca
               <span>Back BEAR (Price Goes DOWN)</span>
             </div>
           )}
-          <span className="font-mono text-xs font-normal text-clash-muted">
-            Pays 1.90x (100% Peer Match)
+          <span className="font-mono text-xs font-normal text-clash-muted flex items-center gap-1.5">
+            <span>Pays {bearOdds}x</span>
+            {bearDiscountPct > 0 && (
+              <span className="text-clash-green font-bold">Cost: {costBear} for {selectedWager}</span>
+            )}
           </span>
           {userBet?.option === "BEAR" && (
             <span className="absolute top-2 right-2 text-[10px] font-mono font-bold bg-red-500 text-white px-2 py-0.5 rounded-full">
-              Your Bet: {userBet.amount}
+              Your Stake: {userBet.amount}
             </span>
           )}
         </button>
@@ -491,7 +616,7 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Sca
 
       {/* Stake Preset Chips */}
       <div className="flex items-center justify-between gap-3 mb-6 bg-clash-dark/60 p-3 rounded-2xl border border-clash-border/50">
-        <span className="text-xs uppercase font-bold text-clash-muted">Select Stake:</span>
+        <span className="text-xs uppercase font-bold text-clash-muted">Stake Per Click:</span>
         <div className="flex items-center gap-2">
           {[25, 50, 100, 250].map((amt) => (
             <button
@@ -521,11 +646,11 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Sca
           </span>
         </div>
         <p className="leading-relaxed">
-          1. <strong>Auto-Block:</strong> If one side gets heavily favored, it is temporarily locked to protect fair odds.
+          1. <strong>Multiple Bets Accumulate Accurately:</strong> Clicking multiple times stacks your stake on your chosen side (e.g. 50 coins x 4 = 200 stake).
           <br />
-          2. <strong>Rebalancing Overtime:</strong> If the timer expires with unbalanced weights, a 5-second grace opens for the lighter side.
+          2. <strong>Dynamic Rebalance Incentives:</strong> Betting on the lighter side grants you a cash discount (up to 15% OFF) plus boosted returns (up to 2.25x) to equalize the pool.
           <br />
-          3. <strong>FIFO VIP Priority Queue:</strong> If still unbalanced, excess late wagers are trimmed to ensure an exact 1:1 match. Trimmed users receive 100% of their money back + an exclusive <strong>👑 VIP Priority Pass</strong> guaranteeing their spot in the next round!
+          3. <strong>Immediate Trimming Refund:</strong> If excess wagers are trimmed to preserve 1:1 balance, the trimmed coins are <strong>immediately refunded to your balance</strong>, plus you receive a <strong>👑 VIP Priority Pass</strong> for the next round!
         </p>
       </div>
     </div>

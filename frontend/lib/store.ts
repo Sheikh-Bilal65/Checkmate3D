@@ -50,11 +50,16 @@ export function useClashStore() {
     saveBalance(1000);
   };
 
-  const recordDemoWin = (wonProfit: number) => {
+  const refundDemo = (amount: number) => {
+    saveBalance(demoBalance + amount);
+  };
+
+  const recordDemoWin = (grossPayout: number, profitToShow?: number) => {
     const nextStreak = winStreak + 1;
     setWinStreak(nextStreak);
-    setLastWonDemoAmount(wonProfit);
-    saveBalance(demoBalance + wonProfit);
+    const profit = profitToShow !== undefined ? profitToShow : grossPayout;
+    setLastWonDemoAmount(profit);
+    saveBalance(demoBalance + grossPayout);
 
     if (typeof window !== "undefined") {
       localStorage.setItem("clash99_streak", nextStreak.toString());
@@ -79,6 +84,7 @@ export function useClashStore() {
     setGameMode,
     demoBalance,
     refillDemo,
+    refundDemo,
     winStreak,
     showConversionModal,
     setShowConversionModal,

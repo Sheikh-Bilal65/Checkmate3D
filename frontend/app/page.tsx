@@ -18,6 +18,7 @@ export default function Home() {
     setGameMode,
     demoBalance,
     refillDemo,
+    refundDemo,
     winStreak,
     showConversionModal,
     setShowConversionModal,
@@ -149,6 +150,7 @@ export default function Home() {
               demoBalance={demoBalance}
               onDemoWin={recordDemoWin}
               onDemoLoss={recordDemoLoss}
+              onDemoRefund={refundDemo}
             />
           )}
 
@@ -158,6 +160,7 @@ export default function Home() {
               demoBalance={demoBalance}
               onDemoWin={recordDemoWin}
               onDemoLoss={recordDemoLoss}
+              onDemoRefund={refundDemo}
             />
           )}
 
@@ -167,6 +170,7 @@ export default function Home() {
               demoBalance={demoBalance}
               onDemoWin={recordDemoWin}
               onDemoLoss={recordDemoLoss}
+              onDemoRefund={refundDemo}
             />
           )}
 

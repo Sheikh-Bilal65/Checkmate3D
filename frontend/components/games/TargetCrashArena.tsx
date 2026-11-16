@@ -21,6 +21,7 @@ import {
   Lock,
   Crown,
   AlertTriangle,
+  Zap,
 } from "lucide-react";
 import { GameMode } from "@/lib/store";
 import { sounds } from "@/lib/sound";
@@ -31,13 +32,22 @@ import { auditLogger } from "@/lib/logger";
 interface TargetCrashProps {
   mode: GameMode;
   demoBalance: number;
-  onDemoWin: (profit: number) => void;
+  onDemoWin: (payout: number, profit?: number) => void;
   onDemoLoss: (wager: number) => void;
+  onDemoRefund?: (amount: number) => void;
 }
 
 type RoundStatus = "COUNTDOWN" | "OVERTIME" | "FLYING" | "FINISHED";
 
-export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: TargetCrashProps) {
+interface ActiveUserBet {
+  choice: "OVER" | "UNDER";
+  target: number;
+  amount: number;      // Credited stake in pool
+  paidCost: number;    // Coins actually debited after rebalance discount
+  odds: number;        // Dynamic multiplier locked in
+}
+
+export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemoRefund }: TargetCrashProps) {
   const { isConnected } = useAccount();
 
   // Round Lifecycle
@@ -50,7 +60,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
   const [selectedTarget, setSelectedTarget] = useState<number>(1.50);
   const [selectedChoice, setSelectedChoice] = useState<"OVER" | "UNDER">("OVER");
   const [selectedWager, setSelectedWager] = useState<number>(50);
-  const [userBet, setUserBet] = useState<{ choice: "OVER" | "UNDER"; target: number; amount: number } | null>(null);
+  const [userBet, setUserBet] = useState<ActiveUserBet | null>(null);
 
   // VIP Pass
   const [hasVIPPriority, setHasVIPPriority] = useState<boolean>(false);
@@ -60,17 +70,31 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
   const [weightOver, setWeightOver] = useState<number>(600);
   const [weightUnder, setWeightUnder] = useState<number>(550);
 
+  // Dynamic odds & rebalancing discount
+  const totalWeight = weightOver + weightUnder;
+  const overDominance = totalWeight > 0 ? (weightOver - weightUnder) / totalWeight : 0;
+
+  // Lighter side gets up to 15% discount on entry price & up to 2.25x boosted return!
+  const underDiscountPct = overDominance > 0.05 ? Math.min(15, Math.round(overDominance * 40)) : 0;
+  const overDiscountPct = overDominance < -0.05 ? Math.min(15, Math.round(Math.abs(overDominance) * 40)) : 0;
+
+  const overOdds = +(Math.max(1.70, 1.90 - overDominance * 0.8)).toFixed(2);
+  const underOdds = +(Math.min(2.25, 1.90 + overDominance * 0.8)).toFixed(2);
+
+  const costOver = Math.round(selectedWager * (1 - overDiscountPct / 100));
+  const costUnder = Math.round(selectedWager * (1 - underDiscountPct / 100));
+
   // Rocket Canvas State
   const [multiplier, setMultiplier] = useState<number>(1.0);
   const [crashPoint, setCrashPoint] = useState<number | null>(null);
   const [lastWon, setLastWon] = useState<boolean | null>(null);
+  const [lastPayout, setLastPayout] = useState<number | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const animationFrameRef = useRef<number | null>(null);
   const startTimeRef = useRef<number>(0);
   const particlesRef = useRef<Array<{ x: number; y: number; vx: number; vy: number; alpha: number; size: number; color: string }>>([]);
 
-  const totalWeight = weightOver + weightUnder;
   const isOverLocked = totalWeight > 0 && weightOver / totalWeight >= 0.58 && weightOver - weightUnder >= 120;
   const isUnderLocked = totalWeight > 0 && weightUnder / totalWeight >= 0.58 && weightUnder - weightOver >= 120;
 
@@ -122,7 +146,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
     return () => clearInterval(timer);
   }, [status, weightOver, weightUnder, roundNumber]);
 
-  // Trim excess weight to guarantee 100% 1:1 zero house risk
+  // Trim excess weight, refund trimmed portion immediately, & grant VIP Pass
   const handleScaleBalancingAndLaunch = () => {
     const balancedWeight = Math.min(weightOver, weightUnder);
     const excess = Math.abs(weightOver - weightUnder);
@@ -130,17 +154,24 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
     if (userBet) {
       const heavySide = weightOver > weightUnder ? "OVER" : "UNDER";
       if (userBet.choice === heavySide) {
-        setHasVIPPriority(true);
-        sounds.playVIP();
-        setVipNotification(
-          `👑 TargetCrash Rebalance: Your bet was trimmed to preserve 1:1 zero house risk. Awarded VIP Priority Pass for Round #${roundNumber + 1}!`
-        );
-        auditLogger.addLog(
-          "VIP_QUEUE",
-          `User granted VIP Priority Pass for TargetCrash Round #${roundNumber + 1}. 100% principal refunded.`,
-          { roundNumber, excess },
-          "success"
-        );
+        const userTrimmed = Math.min(userBet.amount, excess);
+        if (userTrimmed > 0) {
+          if (mode === "demo" && onDemoRefund) {
+            onDemoRefund(userTrimmed);
+          }
+          setUserBet((prev) => (prev ? { ...prev, amount: prev.amount - userTrimmed } : null));
+          setHasVIPPriority(true);
+          sounds.playVIP();
+          setVipNotification(
+            `👑 TargetCrash Rebalance: ${userTrimmed} coins were trimmed to maintain 1:1 scale and refunded to your balance! Awarded VIP Priority Pass for Round #${roundNumber + 1}!`
+          );
+          auditLogger.addLog(
+            "VIP_QUEUE",
+            `User trimmed ${userTrimmed} coins on ${heavySide}. ${userTrimmed} refunded. Remaining active stake: ${userBet.amount - userTrimmed}. Awarded VIP Pass.`,
+            { roundNumber, userTrimmed },
+            "success"
+          );
+        }
       }
     }
 
@@ -178,11 +209,9 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
       const elapsed = time - startTimeRef.current;
       const progress = Math.min(1, elapsed / duration);
 
-      // Multiplier increases exponentially
       const currentMult = 1.0 + Math.pow(progress, 2.2) * (targetCrash - 1.0);
       setMultiplier(currentMult);
 
-      // Render Canvas
       const canvas = canvasRef.current;
       if (canvas) {
         const ctx = canvas.getContext("2d");
@@ -194,7 +223,6 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
       if (progress < 1) {
         animationFrameRef.current = requestAnimationFrame(animate);
       } else {
-        // Rocket crashes!
         setMultiplier(targetCrash);
         const canvas = canvasRef.current;
         if (canvas) {
@@ -214,32 +242,33 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
     setStatus("FINISHED");
 
     const overWon = finalCrash >= selectedTarget;
-    const isUserWinner = userBet ? (userBet.choice === "OVER" ? overWon : !overWon) && !hasVIPPriority : false;
-    const payout = userBet ? +(userBet.amount * 1.90).toFixed(2) : 0;
-    const profit = userBet ? +(payout - userBet.amount).toFixed(2) : 0;
+    const isUserWinner = userBet ? (userBet.choice === "OVER" ? overWon : !overWon) && !hasVIPPriority && userBet.amount > 0 : false;
+    const userOdds = userBet?.odds || 1.90;
+    const payout = userBet ? +(userBet.amount * userOdds).toFixed(2) : 0;
+    const profit = userBet ? +(payout - userBet.paidCost).toFixed(2) : 0;
 
     setLastWon(isUserWinner);
+    setLastPayout(payout);
 
     if (isUserWinner) {
       sounds.playWin();
       confetti({ particleCount: 85, spread: 75, origin: { y: 0.6 } });
       if (mode === "demo") {
-        onDemoWin(profit);
+        // Credits gross payout (returning initial stake + profit!)
+        onDemoWin(payout, profit);
       }
       auditLogger.addLog(
         "ESCROW",
-        `TargetCrash Round #${roundNumber} Settled at ${finalCrash.toFixed(2)}x. User Won: +${profit} (Payout 1.90x). House Fee Swept (5%).`,
-        { finalCrash, payout, profit },
+        `TargetCrash Round #${roundNumber} Settled at ${finalCrash.toFixed(2)}x. User Won: +${profit} (Gross Payout ${payout} on ${userBet?.paidCost} stake).`,
+        { finalCrash, payout, profit, stake: userBet?.paidCost },
         "success"
       );
     } else if (userBet && !hasVIPPriority) {
-      if (mode === "demo") {
-        onDemoLoss(userBet.amount);
-      }
+      // Stake was already deducted upon betting. No second deduction!
       auditLogger.addLog(
         "ESCROW",
-        `TargetCrash Round #${roundNumber} Settled at ${finalCrash.toFixed(2)}x. User lost: -${userBet.amount}. Opposing peer claimed pot.`,
-        { finalCrash, lostAmount: userBet.amount },
+        `TargetCrash Round #${roundNumber} Settled at ${finalCrash.toFixed(2)}x. User lost: -${userBet.paidCost}. Opposing peer claimed pot.`,
+        { finalCrash, lostAmount: userBet.paidCost },
         "info"
       );
     }
@@ -310,7 +339,6 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
     const endX = startX + progress * (width - 120);
     const endY = startY - Math.pow(progress, 1.6) * (height - 90);
 
-    // Gradient trail
     const grad = ctx.createLinearGradient(startX, startY, endX, endY);
     grad.addColorStop(0, "rgba(0, 231, 1, 0)");
     grad.addColorStop(1, isCrashed ? "rgba(239, 68, 68, 0.8)" : "rgba(0, 231, 1, 0.8)");
@@ -322,7 +350,6 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
     ctx.quadraticCurveTo(startX + (endX - startX) * 0.4, startY, endX, endY);
     ctx.stroke();
 
-    // Draw Rocket or Explosion
     if (!isCrashed) {
       ctx.save();
       ctx.translate(endX, endY);
@@ -339,25 +366,47 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
   const handlePlaceBet = (choice: "OVER" | "UNDER") => {
     if (status !== "COUNTDOWN" && status !== "OVERTIME") return;
 
+    // Prevent conflicting bet on opposite side within the same round
+    if (userBet && userBet.choice !== choice) {
+      alert(`⚠️ You have already backed ${userBet.choice} with ${userBet.amount} coins this round! You cannot bet against yourself. Add more to ${userBet.choice} or wait for Round #${roundNumber + 1}.`);
+      return;
+    }
+
     if (choice === "OVER" && isOverLocked) {
-      alert("🔒 OVER is capped (too heavy)! Bet on UNDER to balance the scale and launch the rocket!");
+      alert("🔒 OVER is capped (too heavy)! Bet on UNDER with boosted return & discount to balance the scale and launch the rocket!");
       return;
     }
     if (choice === "UNDER" && isUnderLocked) {
-      alert("🔒 UNDER is capped (too heavy)! Bet on OVER to balance the scale and launch the rocket!");
+      alert("🔒 UNDER is capped (too heavy)! Bet on OVER with boosted return & discount to balance the scale and launch the rocket!");
       return;
     }
 
+    const effectiveCost = choice === "OVER" ? costOver : costUnder;
+    const discountPct = choice === "OVER" ? overDiscountPct : underDiscountPct;
+    const targetOdds = choice === "OVER" ? overOdds : underOdds;
+
     if (mode === "demo") {
-      if (demoBalance < selectedWager) {
+      if (demoBalance < effectiveCost) {
         alert("Insufficient Demo Coins! Click '+ Refill' on top to get more.");
         return;
       }
-      onDemoLoss(selectedWager);
+      onDemoLoss(effectiveCost);
     }
 
     sounds.playFlip();
-    setUserBet({ choice, target: selectedTarget, amount: selectedWager });
+
+    // Accumulate stake across multiple clicks!
+    setUserBet((prev) => {
+      const newAmount = prev ? prev.amount + selectedWager : selectedWager;
+      const newPaid = prev ? prev.paidCost + effectiveCost : effectiveCost;
+      return {
+        choice,
+        target: selectedTarget,
+        amount: newAmount,
+        paidCost: newPaid,
+        odds: targetOdds,
+      };
+    });
 
     if (choice === "OVER") {
       setWeightOver((prev) => prev + selectedWager);
@@ -365,10 +414,11 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
       setWeightUnder((prev) => prev + selectedWager);
     }
 
+    const newTotal = (userBet?.amount || 0) + selectedWager;
     auditLogger.addLog(
       "MATCHING",
-      `User placed bet on ${choice} ${selectedTarget}x (${selectedWager} ${mode === "demo" ? "DEMO" : "USDT"}). VIP Priority: ${hasVIPPriority ? "YES" : "NO"}.`,
-      { choice, target: selectedTarget, amount: selectedWager, hasVIPPriority },
+      `User bet on ${choice} ${selectedTarget}x (+${selectedWager} stake, Paid: ${effectiveCost}, Discount: ${discountPct}%, Odds: ${targetOdds}x). Total user stake on ${choice}: ${newTotal}.`,
+      { choice, target: selectedTarget, addedStake: selectedWager, effectiveCost, totalStake: newTotal },
       "info"
     );
 
@@ -393,7 +443,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
                     Round #{roundNumber}
                   </span>
                 </div>
-                <p className="text-xs text-clash-muted">100% Peer-to-Peer • Payout 1.90x</p>
+                <p className="text-xs text-clash-muted">100% Peer-to-Peer • Rebalance Discounts Active</p>
               </div>
             </div>
 
@@ -422,16 +472,16 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
           </div>
 
           {/* Equal Weight Scale Meter */}
-          <div className="mt-4 rounded-2xl bg-clash-dark/70 p-3 border border-clash-border/60">
+          <div className="mt-4 rounded-2xl bg-clash-dark/70 p-3.5 border border-clash-border/60">
             <div className="flex items-center justify-between text-xs mb-1.5 font-mono">
               <span className="text-clash-green font-bold flex items-center gap-1">
-                🚀 OVER: {weightOver} {mode === "demo" ? "DEMO" : "$"}
+                🚀 OVER: {weightOver} {mode === "demo" ? "DEMO" : "$"} ({overOdds}x)
                 {isOverLocked && <Lock className="h-3 w-3 text-red-400 inline" />}
               </span>
               <span className="text-clash-muted text-[10px]">1:1 EQUAL SCALE REQUIREMENT</span>
               <span className="text-clash-saffron font-bold flex items-center gap-1">
                 {isUnderLocked && <Lock className="h-3 w-3 text-red-400 inline" />}
-                💥 UNDER: {weightUnder} {mode === "demo" ? "DEMO" : "$"}
+                💥 UNDER: {weightUnder} {mode === "demo" ? "DEMO" : "$"} ({underOdds}x)
               </span>
             </div>
             <div className="w-full h-2 rounded-full bg-clash-card overflow-hidden flex">
@@ -444,7 +494,40 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
                 className="bg-clash-saffron transition-all duration-300"
               />
             </div>
+
+            {/* Rebalance Bonus Announcement */}
+            {(overDiscountPct > 0 || underDiscountPct > 0) && (
+              <div className="mt-2.5 flex items-center justify-center gap-1 text-[11px] font-bold text-clash-green bg-clash-green/10 py-1 px-3 rounded-lg border border-clash-green/30 animate-pulse">
+                <Zap className="h-3.5 w-3.5" />
+                <span>
+                  {overDiscountPct > 0
+                    ? `🔥 REBALANCE BONUS: Back OVER for ${overDiscountPct}% OFF stake + ${overOdds}x Boosted Return!`
+                    : `🔥 REBALANCE BONUS: Back UNDER for ${underDiscountPct}% OFF stake + ${underOdds}x Boosted Return!`}
+                </span>
+              </div>
+            )}
           </div>
+
+          {/* User's Current Accumulated Bet Status */}
+          {userBet && userBet.amount > 0 && (
+            <div className="mt-3 rounded-xl border border-clash-green/40 bg-clash-green/5 p-3 flex items-center justify-between text-xs">
+              <div className="flex items-center gap-2.5">
+                <span className="text-xl">{userBet.choice === "OVER" ? "🚀" : "💥"}</span>
+                <div>
+                  <span className="font-bold text-white">Your Stake on {userBet.choice} {userBet.target.toFixed(2)}x:</span>
+                  <span className="block text-[11px] text-clash-muted">
+                    Total Stake: <strong className="text-clash-green font-mono">{userBet.amount} {mode === "demo" ? "DEMO" : "$"}</strong> (Paid: {userBet.paidCost}) • Locked Odds: <strong>{userBet.odds}x</strong>
+                  </span>
+                </div>
+              </div>
+              <div className="text-right font-mono">
+                <span className="text-[10px] text-clash-muted block">Potential Payout</span>
+                <span className="font-extrabold text-clash-green text-sm">
+                  +{(userBet.amount * userBet.odds).toFixed(1)} {mode === "demo" ? "DEMO" : "$"}
+                </span>
+              </div>
+            </div>
+          )}
 
           {/* VIP Notification */}
           {vipNotification && (
@@ -475,13 +558,13 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
                 >
                   {lastWon ? (
                     <>
-                      <CheckCircle2 className="h-4 w-4" />
-                      <span>YOU WON! Payout: +{(selectedWager * 1.90).toFixed(1)}</span>
+                      <CheckCircle2 className="h-5 w-5" />
+                      <span>YOU WON! Payout: +{lastPayout?.toFixed(1)} (Stake Returned + Profit credited)</span>
                     </>
                   ) : (
                     <>
-                      <AlertCircle className="h-4 w-4" />
-                      <span>LOST -{selectedWager}. Opposing peer claimed pot.</span>
+                      <AlertCircle className="h-5 w-5" />
+                      <span>CRASHED BEFORE TARGET. Opposing peer claimed pot.</span>
                     </>
                   )}
                 </div>
@@ -512,52 +595,68 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
             </div>
           </div>
 
-          {/* Equal Weight Buttons: OVER vs UNDER with Auto-Lock */}
+          {/* Equal Weight Buttons: OVER vs UNDER with Auto-Lock & Rebalance Incentives */}
           <div className="grid grid-cols-2 gap-4 mb-4">
             <button
               onClick={() => handlePlaceBet("OVER")}
               disabled={status === "FLYING" || isOverLocked}
-              className={`flex flex-col items-center justify-center gap-1 rounded-2xl py-3.5 font-bold transition-all border ${
+              className={`flex flex-col items-center justify-center gap-1 rounded-2xl p-4 font-bold transition-all border relative ${
                 isOverLocked
                   ? "bg-clash-dark border-clash-border text-clash-muted opacity-60 cursor-not-allowed"
-                  : selectedChoice === "OVER"
-                  ? "bg-clash-green/20 border-clash-green text-clash-green shadow-[0_0_20px_rgba(0,231,1,0.25)]"
+                  : userBet?.choice === "OVER"
+                  ? "bg-clash-green/25 border-clash-green text-clash-green shadow-[0_0_20px_rgba(0,231,1,0.3)]"
                   : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
               }`}
             >
+              {overDiscountPct > 0 && (
+                <span className="absolute -top-2.5 bg-clash-green text-black font-extrabold text-[10px] px-2 py-0.5 rounded-full shadow-sm animate-bounce">
+                  {overDiscountPct}% DISCOUNT
+                </span>
+              )}
               <div className="flex items-center gap-2">
                 <span>🚀</span>
                 <span>{isOverLocked ? "OVER LOCKED (CAPPED)" : `OVER ${selectedTarget.toFixed(2)}x`}</span>
               </div>
-              <span className="text-[10px] font-mono text-clash-muted">
-                {isOverLocked ? "Needs UNDER to Balance" : "Pays 1.90x"}
-              </span>
+              <div className="font-mono text-[11px] text-clash-muted flex items-center gap-2">
+                <span>Pays {overOdds}x</span>
+                {overDiscountPct > 0 && (
+                  <span className="text-clash-green font-bold">Cost: {costOver} for {selectedWager}</span>
+                )}
+              </div>
             </button>
 
             <button
               onClick={() => handlePlaceBet("UNDER")}
               disabled={status === "FLYING" || isUnderLocked}
-              className={`flex flex-col items-center justify-center gap-1 rounded-2xl py-3.5 font-bold transition-all border ${
+              className={`flex flex-col items-center justify-center gap-1 rounded-2xl p-4 font-bold transition-all border relative ${
                 isUnderLocked
                   ? "bg-clash-dark border-clash-border text-clash-muted opacity-60 cursor-not-allowed"
-                  : selectedChoice === "UNDER"
-                  ? "bg-clash-saffron/20 border-clash-saffron text-clash-saffron shadow-[0_0_20px_rgba(255,87,34,0.25)]"
+                  : userBet?.choice === "UNDER"
+                  ? "bg-clash-saffron/25 border-clash-saffron text-clash-saffron shadow-[0_0_20px_rgba(255,87,34,0.3)]"
                   : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
               }`}
             >
+              {underDiscountPct > 0 && (
+                <span className="absolute -top-2.5 bg-clash-green text-black font-extrabold text-[10px] px-2 py-0.5 rounded-full shadow-sm animate-bounce">
+                  {underDiscountPct}% DISCOUNT
+                </span>
+              )}
               <div className="flex items-center gap-2">
                 <span>💥</span>
                 <span>{isUnderLocked ? "UNDER LOCKED (CAPPED)" : `UNDER ${selectedTarget.toFixed(2)}x`}</span>
               </div>
-              <span className="text-[10px] font-mono text-clash-muted">
-                {isUnderLocked ? "Needs OVER to Balance" : "Pays 1.90x"}
-              </span>
+              <div className="font-mono text-[11px] text-clash-muted flex items-center gap-2">
+                <span>Pays {underOdds}x</span>
+                {underDiscountPct > 0 && (
+                  <span className="text-clash-green font-bold">Cost: {costUnder} for {selectedWager}</span>
+                )}
+              </div>
             </button>
           </div>
 
           {/* Stake Presets */}
           <div className="flex items-center justify-between gap-3 bg-clash-dark/60 p-3 rounded-2xl border border-clash-border/50">
-            <span className="text-xs uppercase font-bold text-clash-muted">Stake:</span>
+            <span className="text-xs uppercase font-bold text-clash-muted">Stake Per Click:</span>
             <div className="flex items-center gap-2">
               {[25, 50, 100, 250].map((amt) => (
                 <button
