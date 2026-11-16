@@ -14,11 +14,14 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en">
+    <html lang="en" suppressHydrationWarning>
       <head>
         <script src="https://telegram.org/js/telegram-web-app.js" async />
       </head>
-      <body className="min-h-screen bg-clash-dark text-white antialiased selection:bg-clash-green selection:text-black">
+      <body
+        suppressHydrationWarning
+        className="min-h-screen bg-clash-dark text-white antialiased selection:bg-clash-green selection:text-black"
+      >
         <Providers>{children}</Providers>
       </body>
     </html>
