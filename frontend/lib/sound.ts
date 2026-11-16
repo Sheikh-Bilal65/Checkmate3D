@@ -2,8 +2,15 @@
 
 class SoundManager {
   private ctx: AudioContext | null = null;
+  public isMuted: boolean = false;
+
+  public toggleMute(): boolean {
+    this.isMuted = !this.isMuted;
+    return this.isMuted;
+  }
 
   private initCtx() {
+    if (this.isMuted) return;
     if (!this.ctx && typeof window !== "undefined") {
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
       if (AudioCtx) {

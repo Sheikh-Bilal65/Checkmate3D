@@ -2,8 +2,9 @@
 
 import React, { useEffect, useState } from "react";
 import { ConnectButton } from "@rainbow-me/rainbowkit";
-import { Zap, Coins, Flame, RefreshCw, ShieldCheck, Wallet } from "lucide-react";
+import { Zap, Coins, Flame, RefreshCw, ShieldCheck, Wallet, Volume2, VolumeX } from "lucide-react";
 import { GameMode } from "@/lib/store";
+import { sounds } from "@/lib/sound";
 
 interface NavbarProps {
   mode: GameMode;
@@ -21,6 +22,12 @@ export function Navbar({
   winStreak,
 }: NavbarProps) {
   const [tgUser, setTgUser] = useState<string | null>(null);
+  const [isMuted, setIsMuted] = useState<boolean>(sounds.isMuted);
+
+  const handleToggleSound = () => {
+    const muted = sounds.toggleMute();
+    setIsMuted(muted);
+  };
 
   useEffect(() => {
     if (typeof window !== "undefined") {
@@ -113,6 +120,15 @@ export function Navbar({
               <span>{winStreak} Streak</span>
             </div>
           )}
+
+          {/* Sound Mute / Unmute Toggle */}
+          <button
+            onClick={handleToggleSound}
+            title={isMuted ? "Unmute Audio FX" : "Mute Audio FX"}
+            className="flex h-9 w-9 items-center justify-center rounded-xl bg-clash-card border border-clash-border text-clash-muted hover:text-white hover:border-clash-green/40 transition-all"
+          >
+            {isMuted ? <VolumeX className="h-4 w-4 text-red-400" /> : <Volume2 className="h-4 w-4 text-clash-green" />}
+          </button>
 
           {tgUser && (
             <div className="hidden md:flex items-center gap-1.5 rounded-xl bg-blue-500/10 border border-blue-500/30 px-2.5 py-1 text-xs font-medium text-blue-400">
