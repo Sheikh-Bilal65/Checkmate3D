@@ -1,13 +1,12 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { useAccount } from "wagmi";
 import { ConnectButton } from "@rainbow-me/rainbowkit";
 import {
   Trophy,
   Clock,
   CheckCircle2,
-  ChevronRight,
   ShieldCheck,
   Flame,
   Loader2,
@@ -19,12 +18,16 @@ import {
   Zap,
   Activity,
   RefreshCw,
+  Target,
+  ArrowRight,
+  History,
 } from "lucide-react";
 import { GameMode } from "@/lib/store";
 import { sounds } from "@/lib/sound";
 import confetti from "canvas-confetti";
 import { usePlaceCricketBetContract } from "@/lib/contracts/hooks";
-import { CricketMatchFeed } from "@/app/api/cricket/live/route";
+import { CricketMatchFeed, DeliveryTelemetry } from "@/app/api/cricket/live/route";
+import { CricketPitchRadar } from "./CricketPitchRadar";
 
 interface CricketPoolProps {
   mode: GameMode;
@@ -34,33 +37,57 @@ interface CricketPoolProps {
   onDemoRefund?: (amount: number) => void;
 }
 
+export type CricketMarketType = "NEXT_BALL" | "OVER_RUNS" | "MATCH_WINNER";
+export type NextBallOption = "DOT_OR_WICKET" | "RUNS_1_OR_2" | "BOUNDARY";
+export type OverRunsOption = "OVER_10_5" | "UNDER_10_5";
+
 interface UserCricketBet {
   id: string;
   matchId: string;
   matchTitle: string;
-  teamChosen: string;
-  option: 0 | 1;
+  marketType: CricketMarketType;
+  subOptionTitle: string;
+  subOptionValue: string;
   wager: number;
   odds: number;
   potentialPayout: number;
   status: "ACTIVE" | "WON" | "LOST";
+  targetDeliveryId?: string;
+  targetOverNumber?: number;
+  resolutionNote?: string;
+  timestamp: number;
 }
 
-export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss, onDemoRefund }: CricketPoolProps) {
+export function CricketPool({
+  mode,
+  demoBalance,
+  onDemoWin,
+  onDemoLoss,
+  onDemoRefund,
+}: CricketPoolProps) {
   const { isConnected } = useAccount();
   const { placeBet, isPending: isBetPending, isConfirming } = usePlaceCricketBetContract();
 
   const [matches, setMatches] = useState<CricketMatchFeed[]>([]);
   const [selectedMatchId, setSelectedMatchId] = useState<string>("match-ind-aus");
-  const [selectedOption, setSelectedOption] = useState<0 | 1>(0);
+  const [activeMarketTab, setActiveMarketTab] = useState<CricketMarketType>("NEXT_BALL");
+
+  // Selection states
+  const [selectedMatchOption, setSelectedMatchOption] = useState<0 | 1>(0); // Match winner (0 = Team A, 1 = Team B)
+  const [selectedNextBallOption, setSelectedNextBallOption] = useState<NextBallOption>("BOUNDARY");
+  const [selectedOverRunsOption, setSelectedOverRunsOption] = useState<OverRunsOption>("OVER_10_5");
+
   const [wager, setWager] = useState<number>(50);
   const [onChainStatus, setOnChainStatus] = useState<string | null>(null);
   const [userBets, setUserBets] = useState<UserCricketBet[]>([]);
-  const [resolvingBetId, setResolvingBetId] = useState<string | null>(null);
   const [isFeedLive, setIsFeedLive] = useState<boolean>(true);
   const [latency, setLatency] = useState<number>(14);
   const [lastSyncTime, setLastSyncTime] = useState<number>(Date.now());
   const [isManualRefreshing, setIsManualRefreshing] = useState<boolean>(false);
+  const [lastResolvedNotification, setLastResolvedNotification] = useState<string | null>(null);
+
+  // Keep track of the last delivery ID we evaluated for autonomous settlement
+  const lastEvaluatedDeliveryIdRef = useRef<string | null>(null);
 
   // Fetch live real-time cricket data feed
   const fetchLiveCricketData = async () => {
@@ -80,7 +107,7 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss, onDemoRe
     }
   };
 
-  // Initial load and fast 2.5s polling loop
+  // Initial load and fast 2.2s polling loop
   useEffect(() => {
     fetchLiveCricketData();
 
@@ -96,6 +123,127 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss, onDemoRe
   // Find currently selected match
   const selectedMatch = matches.find((m) => m.id === selectedMatchId) || matches[0];
 
+  // =========================================================================
+  // AUTONOMOUS SETTLEMENT ENGINE
+  // =========================================================================
+  useEffect(() => {
+    if (!selectedMatch || !selectedMatch.latestDelivery) return;
+    const latestDel = selectedMatch.latestDelivery;
+
+    // Only evaluate when a NEW delivery ID arrives
+    if (lastEvaluatedDeliveryIdRef.current === latestDel.deliveryId) return;
+
+    // If this is the initial load, record ID and skip historical evaluation
+    if (lastEvaluatedDeliveryIdRef.current === null) {
+      lastEvaluatedDeliveryIdRef.current = latestDel.deliveryId;
+      return;
+    }
+
+    lastEvaluatedDeliveryIdRef.current = latestDel.deliveryId;
+
+    // Check all active user bets for this match
+    setUserBets((prevBets) => {
+      let balanceCredit = 0;
+      let profitCredit = 0;
+      let wonAny = false;
+
+      const updatedBets = prevBets.map((bet) => {
+        if (bet.status !== "ACTIVE" || bet.matchId !== selectedMatch.id) {
+          return bet;
+        }
+
+        // 1. Next Ball Micro-Market Autonomous Resolution
+        if (bet.marketType === "NEXT_BALL") {
+          let isWin = false;
+          let outcomeDesc = "";
+
+          if (bet.subOptionValue === "DOT_OR_WICKET") {
+            isWin = latestDel.runs === 0 || latestDel.isWicket;
+            outcomeDesc = latestDel.isWicket ? "Wicket! Timber!" : "0 Runs (Dot)";
+          } else if (bet.subOptionValue === "RUNS_1_OR_2") {
+            isWin = latestDel.runs === 1 || latestDel.runs === 2;
+            outcomeDesc = `${latestDel.runs} Run(s) Scored`;
+          } else if (bet.subOptionValue === "BOUNDARY") {
+            isWin = latestDel.runs === 4 || latestDel.runs === 6 || latestDel.isBoundary;
+            outcomeDesc = latestDel.runs === 6 ? "⚡ MAXIMUM 6!" : "🔥 FOUR!";
+          }
+
+          if (isWin) {
+            wonAny = true;
+            balanceCredit += bet.potentialPayout;
+            profitCredit += +(bet.potentialPayout - bet.wager).toFixed(2);
+            setLastResolvedNotification(
+              `🎉 Ball ${latestDel.overNumber}.${latestDel.ballNumber} WON! Payout: +$${bet.potentialPayout.toFixed(2)} (${outcomeDesc})`
+            );
+            return {
+              ...bet,
+              status: "WON" as const,
+              resolutionNote: `Ball ${latestDel.overNumber}.${latestDel.ballNumber} [${latestDel.eventLabel}]: ${outcomeDesc} • Won $${bet.potentialPayout.toFixed(2)}`,
+            };
+          } else {
+            setLastResolvedNotification(
+              `Ball ${latestDel.overNumber}.${latestDel.ballNumber} Result: ${latestDel.eventLabel} (${latestDel.runs} runs)`
+            );
+            return {
+              ...bet,
+              status: "LOST" as const,
+              resolutionNote: `Ball ${latestDel.overNumber}.${latestDel.ballNumber} [${latestDel.eventLabel}]: ${latestDel.runs} runs, ${latestDel.pitchLine.replace("_", " ")}`,
+            };
+          }
+        }
+
+        // 2. Over Total Runs Autonomous Resolution (Settles when ball 6 completes)
+        if (bet.marketType === "OVER_RUNS") {
+          if (latestDel.ballNumber === 6) {
+            const finalOverRuns = latestDel.currentOverRuns;
+            const target = selectedMatch.currentOverMarket?.targetRuns || 10.5;
+            const isOver = finalOverRuns > target;
+            const userPickedOver = bet.subOptionValue === "OVER_10_5";
+            const isWin = (userPickedOver && isOver) || (!userPickedOver && !isOver);
+
+            if (isWin) {
+              wonAny = true;
+              balanceCredit += bet.potentialPayout;
+              profitCredit += +(bet.potentialPayout - bet.wager).toFixed(2);
+              setLastResolvedNotification(
+                `🎉 Over ${latestDel.overNumber} WON! Total: ${finalOverRuns} runs • Payout: +$${bet.potentialPayout.toFixed(2)}`
+              );
+              return {
+                ...bet,
+                status: "WON" as const,
+                resolutionNote: `Over ${latestDel.overNumber} Complete: ${finalOverRuns} Runs scored vs ${target} Target`,
+              };
+            } else {
+              return {
+                ...bet,
+                status: "LOST" as const,
+                resolutionNote: `Over ${latestDel.overNumber} Complete: ${finalOverRuns} Runs scored vs ${target} Target`,
+              };
+            }
+          }
+        }
+
+        return bet;
+      });
+
+      // Trigger audio & confetti for any wins
+      if (wonAny && balanceCredit > 0) {
+        sounds.playWin();
+        confetti({
+          particleCount: 90,
+          spread: 75,
+          origin: { y: 0.6 },
+          colors: ["#00e701", "#38bdf8", "#fbbf24"],
+        });
+        if (mode === "demo") {
+          onDemoWin(balanceCredit, profitCredit);
+        }
+      }
+
+      return updatedBets;
+    });
+  }, [selectedMatch?.latestDelivery?.deliveryId]);
+
   if (!selectedMatch) {
     return (
       <div className="flex flex-col items-center justify-center p-12 text-center rounded-3xl bg-clash-card border border-clash-border">
@@ -106,24 +254,84 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss, onDemoRe
     );
   }
 
-  const totalPool = selectedMatch.poolA + selectedMatch.poolB;
-  const percentA = Math.round((selectedMatch.poolA / Math.max(1, totalPool)) * 100);
+  // =========================================================================
+  // PARIMUTUEL ODDS CALCULATIONS (Zero House Counterparty Risk)
+  // =========================================================================
+
+  // Market 1: Next Ball Odds Calculation
+  const nextPools = selectedMatch.nextBallPools || { dotOrWicket: 1420, runs1or2: 2150, boundary: 930 };
+  const totalNextBallPool = nextPools.dotOrWicket + nextPools.runs1or2 + nextPools.boundary;
+  const netNextBallPool = totalNextBallPool * 0.95; // 5% flat fee
+  const oddsDotOrWicket = +(netNextBallPool / Math.max(1, nextPools.dotOrWicket)).toFixed(2);
+  const oddsRuns1or2 = +(netNextBallPool / Math.max(1, nextPools.runs1or2)).toFixed(2);
+  const oddsBoundary = +(netNextBallPool / Math.max(1, nextPools.boundary)).toFixed(2);
+
+  // Market 2: Over Runs Odds Calculation
+  const overMarket = selectedMatch.currentOverMarket || {
+    overNumber: 18,
+    targetRuns: 10.5,
+    currentRuns: 7,
+    ballsCompleted: 4,
+    overPool: 3400,
+    underPool: 2900,
+  };
+  const totalOverPool = overMarket.overPool + overMarket.underPool;
+  const netOverPool = totalOverPool * 0.95;
+  const oddsOver = +(netOverPool / Math.max(1, overMarket.overPool)).toFixed(2);
+  const oddsUnder = +(netOverPool / Math.max(1, overMarket.underPool)).toFixed(2);
+
+  // Market 3: Match Winner Odds Calculation
+  const totalMatchPool = selectedMatch.poolA + selectedMatch.poolB;
+  const percentA = Math.round((selectedMatch.poolA / Math.max(1, totalMatchPool)) * 100);
   const percentB = 100 - percentA;
+  const netMatchPoolA = totalMatchPool - Math.min(totalMatchPool * 0.05, selectedMatch.poolB);
+  const netMatchPoolB = totalMatchPool - Math.min(totalMatchPool * 0.05, selectedMatch.poolA);
+  const oddsMatchA = +(netMatchPoolA / Math.max(1, selectedMatch.poolA)).toFixed(2);
+  const oddsMatchB = +(netMatchPoolB / Math.max(1, selectedMatch.poolB)).toFixed(2);
 
-  // Exact Parimutuel math with safe fee capping ($0.00 house counterparty risk)
-  const losingPoolA = selectedMatch.poolB;
-  const losingPoolB = selectedMatch.poolA;
-  const feeBps = 0.05; // 5% platform fee
-  const rawFee = totalPool * feeBps;
-  const feeA = Math.min(rawFee, losingPoolA);
-  const feeB = Math.min(rawFee, losingPoolB);
-  const netPoolA = totalPool - feeA;
-  const netPoolB = totalPool - feeB;
-  const impliedOddsA = Math.max(1.0, netPoolA / Math.max(1, selectedMatch.poolA)).toFixed(2);
-  const impliedOddsB = Math.max(1.0, netPoolB / Math.max(1, selectedMatch.poolB)).toFixed(2);
+  // Determine current active odds based on market and subOption
+  let activeOdds = 2.0;
+  let activeTitle = "";
+  let activeSubOption = "";
 
-  const currentOdds = parseFloat(selectedOption === 0 ? impliedOddsA : impliedOddsB);
-  const estimatedReturn = +(wager * currentOdds).toFixed(2);
+  if (activeMarketTab === "NEXT_BALL") {
+    if (selectedNextBallOption === "DOT_OR_WICKET") {
+      activeOdds = oddsDotOrWicket;
+      activeTitle = "Next Ball: Dot / Wicket (0 or W)";
+      activeSubOption = "DOT_OR_WICKET";
+    } else if (selectedNextBallOption === "RUNS_1_OR_2") {
+      activeOdds = oddsRuns1or2;
+      activeTitle = "Next Ball: Runs Scored (1 or 2 Runs)";
+      activeSubOption = "RUNS_1_OR_2";
+    } else {
+      activeOdds = oddsBoundary;
+      activeTitle = "Next Ball: Boundary (4 or 6 Maximum!)";
+      activeSubOption = "BOUNDARY";
+    }
+  } else if (activeMarketTab === "OVER_RUNS") {
+    if (selectedOverRunsOption === "OVER_10_5") {
+      activeOdds = oddsOver;
+      activeTitle = `Over ${overMarket.overNumber}: OVER ${overMarket.targetRuns} Runs`;
+      activeSubOption = "OVER_10_5";
+    } else {
+      activeOdds = oddsUnder;
+      activeTitle = `Over ${overMarket.overNumber}: UNDER ${overMarket.targetRuns} Runs`;
+      activeSubOption = "UNDER_10_5";
+    }
+  } else {
+    // MATCH_WINNER
+    if (selectedMatchOption === 0) {
+      activeOdds = oddsMatchA;
+      activeTitle = `${selectedMatch.teamA.name} ${selectedMatch.teamA.flag} to Win`;
+      activeSubOption = "TEAM_A";
+    } else {
+      activeOdds = oddsMatchB;
+      activeTitle = `${selectedMatch.teamB.name} ${selectedMatch.teamB.flag} to Win`;
+      activeSubOption = "TEAM_B";
+    }
+  }
+
+  const estimatedReturn = +(wager * activeOdds).toFixed(2);
   const estimatedProfit = +(estimatedReturn - wager).toFixed(2);
 
   const teamAName = `${selectedMatch.teamA.name} ${selectedMatch.teamA.flag}`;
@@ -137,7 +345,6 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss, onDemoRe
   };
 
   const handlePlaceBet = async () => {
-    // 1. Demo Mode
     if (mode === "demo") {
       if (demoBalance < wager) {
         alert("Insufficient Demo Coins! Click '+ Refill' on top to get more.");
@@ -151,26 +358,44 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss, onDemoRe
         id: `bet-${Date.now()}`,
         matchId: selectedMatch.id,
         matchTitle: `${teamAName} vs ${teamBName}`,
-        teamChosen: selectedOption === 0 ? teamAName : teamBName,
-        option: selectedOption,
+        marketType: activeMarketTab,
+        subOptionTitle: activeTitle,
+        subOptionValue: activeSubOption,
         wager,
-        odds: currentOdds,
+        odds: activeOdds,
         potentialPayout: estimatedReturn,
         status: "ACTIVE",
+        targetDeliveryId: selectedMatch.latestDelivery?.deliveryId,
+        targetOverNumber: overMarket.overNumber,
+        timestamp: Date.now(),
       };
 
       setUserBets((prev) => [newBet, ...prev]);
 
+      // Dynamically add wager to local pool for responsive peer AMM feedback
       setMatches((prev) =>
         prev.map((m) => {
           if (m.id === selectedMatch.id) {
-            return {
-              ...m,
-              poolA: selectedOption === 0 ? m.poolA + wager : m.poolA,
-              poolB: selectedOption === 1 ? m.poolB + wager : m.poolB,
-              totalVolume: m.totalVolume + wager,
-              peerBettorsCount: m.peerBettorsCount + 1,
-            };
+            if (activeMarketTab === "MATCH_WINNER") {
+              return {
+                ...m,
+                poolA: selectedMatchOption === 0 ? m.poolA + wager : m.poolA,
+                poolB: selectedMatchOption === 1 ? m.poolB + wager : m.poolB,
+                totalVolume: m.totalVolume + wager,
+                peerBettorsCount: m.peerBettorsCount + 1,
+              };
+            } else if (activeMarketTab === "NEXT_BALL") {
+              return {
+                ...m,
+                nextBallPools: {
+                  ...m.nextBallPools,
+                  dotOrWicket: selectedNextBallOption === "DOT_OR_WICKET" ? m.nextBallPools.dotOrWicket + wager : m.nextBallPools.dotOrWicket,
+                  runs1or2: selectedNextBallOption === "RUNS_1_OR_2" ? m.nextBallPools.runs1or2 + wager : m.nextBallPools.runs1or2,
+                  boundary: selectedNextBallOption === "BOUNDARY" ? m.nextBallPools.boundary + wager : m.nextBallPools.boundary,
+                },
+                totalVolume: m.totalVolume + wager,
+              };
+            }
           }
           return m;
         })
@@ -179,7 +404,7 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss, onDemoRe
       return;
     }
 
-    // 2. Real On-Chain Mode
+    // Real On-Chain Mode
     if (!isConnected) {
       alert("Please connect your Web3 wallet first to place on-chain bets.");
       return;
@@ -188,10 +413,8 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss, onDemoRe
     try {
       setOnChainStatus("Requesting wallet signature...");
       const wagerEth = (wager * 0.0005).toFixed(4);
-
-      const hash = await placeBet(selectedMatch.contractMatchId, selectedOption, wagerEth);
+      const hash = await placeBet(selectedMatch.contractMatchId, selectedMatchOption, wagerEth);
       setOnChainStatus(`Bet placed on-chain! Tx: ${hash.slice(0, 10)}...`);
-
       sounds.playWin();
       confetti({ particleCount: 75, spread: 65, origin: { y: 0.6 } });
     } catch (err: any) {
@@ -200,7 +423,7 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss, onDemoRe
     }
   };
 
-  // Cancel bet with 100% full refund before match outcome
+  // Cancel bet with 100% full refund before resolution
   const handleCancelCricketBet = (betId: string) => {
     const bet = userBets.find((b) => b.id === betId);
     if (!bet || bet.status !== "ACTIVE") return;
@@ -209,62 +432,16 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss, onDemoRe
       onDemoRefund(bet.wager);
     }
 
-    setMatches((prev) =>
-      prev.map((m) => {
-        if (m.id === bet.matchId) {
-          return {
-            ...m,
-            poolA: bet.option === 0 ? Math.max(0, m.poolA - bet.wager) : m.poolA,
-            poolB: bet.option === 1 ? Math.max(0, m.poolB - bet.wager) : m.poolB,
-            totalVolume: Math.max(0, m.totalVolume - bet.wager),
-          };
-        }
-        return m;
-      })
-    );
-
     setUserBets((prev) => prev.filter((b) => b.id !== betId));
     sounds.playLock();
   };
 
-  // Provably fair match resolution simulator
-  const handleSimulateResult = (betId: string) => {
-    const bet = userBets.find((b) => b.id === betId);
-    if (!bet || bet.status !== "ACTIVE") return;
-
-    setResolvingBetId(betId);
-    sounds.playLock();
-
-    setTimeout(() => {
-      const isWinner = Math.random() > 0.45;
-
-      setUserBets((prev) =>
-        prev.map((b) => {
-          if (b.id === betId) {
-            return {
-              ...b,
-              status: isWinner ? "WON" : "LOST",
-            };
-          }
-          return b;
-        })
-      );
-
-      setResolvingBetId(null);
-
-      if (isWinner) {
-        sounds.playWin();
-        confetti({ particleCount: 90, spread: 70, origin: { y: 0.6 } });
-        if (mode === "demo") {
-          onDemoWin(bet.potentialPayout, +(bet.potentialPayout - bet.wager).toFixed(2));
-        }
-      }
-    }, 1500);
-  };
+  const activeBets = userBets.filter((b) => b.status === "ACTIVE");
+  const settledBets = userBets.filter((b) => b.status !== "ACTIVE");
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-      {/* Left Column: Match Fixture Selector */}
+      {/* Left Column: Match Fixture Selector & Feed Status */}
       <div className="lg:col-span-5 flex flex-col gap-3">
         {/* Real-time Network Telemetry Header */}
         <div className="rounded-2xl bg-clash-card border border-clash-border p-3 flex items-center justify-between">
@@ -275,13 +452,13 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss, onDemoRe
             </span>
             <div>
               <div className="text-xs font-black text-white flex items-center gap-1.5">
-                <span>Fast Realtime Feed</span>
+                <span>MCG Hawk-Eye Stream</span>
                 <span className="font-mono text-[10px] text-clash-green bg-clash-green/10 px-1.5 py-0.5 rounded border border-clash-green/30">
                   {latency}ms
                 </span>
               </div>
               <div className="text-[10px] font-mono text-clash-muted">
-                Edge Node: Melbourne / MCG Telemetry
+                Autonomously Resolving Each Delivery
               </div>
             </div>
           </div>
@@ -295,6 +472,14 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss, onDemoRe
             <span>Sync</span>
           </button>
         </div>
+
+        {/* Live Autonomous Resolution Toast Notification */}
+        {lastResolvedNotification && (
+          <div className="rounded-2xl bg-gradient-to-r from-cyan-950/80 to-[#041525] border border-cyan-500/40 p-3 flex items-center gap-2 text-xs font-mono text-cyan-200 animate-in fade-in slide-in-from-top-2">
+            <Sparkles className="h-4 w-4 text-cyan-400 shrink-0 animate-spin-slow" />
+            <span className="truncate flex-1">{lastResolvedNotification}</span>
+          </div>
+        )}
 
         <h3 className="text-xs font-extrabold uppercase tracking-wider text-clash-muted mt-1 flex items-center justify-between">
           <span>Active Cricket Fixtures</span>
@@ -381,11 +566,62 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss, onDemoRe
             </div>
           );
         })}
+
+        {/* Live Batsmen & Bowler In-Play Stats Card */}
+        {selectedMatch.isLive && (
+          <div className="rounded-2xl border border-clash-border/80 bg-clash-dark/90 p-4 space-y-3">
+            <div className="flex items-center justify-between border-b border-clash-border/40 pb-2">
+              <span className="text-xs font-bold text-white flex items-center gap-1.5">
+                <Activity className="h-3.5 w-3.5 text-cyan-400" />
+                <span>On-Crease Live In-Play Stats</span>
+              </span>
+              <span className="text-[10px] font-mono text-clash-muted">
+                Run Rate: <strong className="text-white">{selectedMatch.currentRunRate}</strong>
+              </span>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="text-[10px] uppercase font-bold text-slate-400">Batting</div>
+              {selectedMatch.batsmen.map((bat, idx) => (
+                <div key={idx} className="flex items-center justify-between text-xs font-mono">
+                  <span className="text-white flex items-center gap-1 font-semibold">
+                    {bat.isStriker && <span className="text-clash-green animate-pulse">▶</span>}
+                    {bat.name}
+                  </span>
+                  <span className="text-slate-300">
+                    <strong className="text-white">{bat.runs}*</strong> ({bat.balls}) • SR {bat.strikeRate}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            <div className="pt-2 border-t border-clash-border/30">
+              <div className="text-[10px] uppercase font-bold text-slate-400">Bowling</div>
+              <div className="flex items-center justify-between text-xs font-mono mt-1">
+                <span className="text-white font-semibold">{selectedMatch.bowler.name}</span>
+                <span className="text-slate-300">
+                  <strong className="text-white">{selectedMatch.bowler.wickets}/{selectedMatch.bowler.runs}</strong> ({selectedMatch.bowler.overs} ov)
+                </span>
+              </div>
+              <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                Economy: {selectedMatch.bowler.economy} rpo
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* Right Column: Live Match Telemetry Scoreboard & Betting Arena */}
+      {/* Right Column: Hawk-Eye Pitch Radar & Multi-Market Betting Arena */}
       <div className="lg:col-span-7 flex flex-col gap-4">
-        {/* Real-time Match Telemetry Scoreboard Card */}
+        {/* Pitch Hawk-Eye Visual Delivery Radar */}
+        <CricketPitchRadar
+          delivery={selectedMatch.latestDelivery}
+          bowlerName={selectedMatch.bowler.name}
+          batsmanName={selectedMatch.batsmen.find((b) => b.isStriker)?.name || selectedMatch.batsmen[0].name}
+          venue={selectedMatch.venue}
+        />
+
+        {/* Real-time Match Score Banner & Over Ball Sequence */}
         <div className="rounded-3xl border border-cyan-500/20 bg-gradient-to-b from-[#0b1329] via-clash-card to-clash-card p-5 sm:p-6 shadow-2xl relative overflow-hidden">
           {/* Header Banner */}
           <div className="flex flex-wrap items-center justify-between border-b border-clash-border/60 pb-3 mb-4 gap-2">
@@ -406,213 +642,337 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss, onDemoRe
             <div className="flex items-center gap-2">
               <span className="flex items-center gap-1.5 text-xs font-mono font-bold text-clash-green bg-clash-green/10 border border-clash-green/30 px-3 py-1 rounded-full">
                 <span className="h-2 w-2 rounded-full bg-clash-green animate-ping" />
-                {selectedMatch.status === "LIVE" ? "LIVE BALL TELEMETRY" : "UPCOMING"}
+                AUTONOMOUS SETTLEMENT ACTIVE
               </span>
             </div>
           </div>
 
-          {/* Live Scoreboard Display */}
-          {selectedMatch.isLive && (
-            <div className="space-y-4">
-              {/* Massive Score Row */}
-              <div className="rounded-2xl bg-[#030712]/90 border border-clash-border/80 p-4">
-                <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="text-2xl">{selectedMatch.teamA.flag}</span>
-                      <span className="text-2xl sm:text-3xl font-black text-white tracking-tight">
-                        {selectedMatch.teamA.score}
-                      </span>
-                      <span className="text-sm font-mono text-cyan-400 font-bold bg-cyan-950/80 px-2 py-0.5 rounded border border-cyan-500/30">
-                        {selectedMatch.teamA.overs} ov
-                      </span>
-                    </div>
-                    <p className="text-xs font-semibold text-clash-gold mt-1">
-                      {selectedMatch.statusText}
-                    </p>
-                  </div>
-
-                  {/* Run Rates */}
-                  <div className="flex items-center gap-3 font-mono text-xs">
-                    <div className="text-left sm:text-right">
-                      <span className="text-clash-muted text-[10px] block">CURRENT RR</span>
-                      <span className="font-extrabold text-white text-sm">
-                        {selectedMatch.currentRunRate}
-                      </span>
-                    </div>
-                    {selectedMatch.requiredRunRate && (
-                      <div className="text-left sm:text-right border-l border-clash-border pl-3">
-                        <span className="text-clash-muted text-[10px] block">REQUIRED RR</span>
-                        <span className="font-extrabold text-clash-saffron text-sm">
-                          {selectedMatch.requiredRunRate}
-                        </span>
-                      </div>
-                    )}
-                  </div>
+          {/* Current Score + Over Tracker */}
+          <div className="rounded-2xl bg-[#030712]/90 border border-clash-border/80 p-4 mb-5">
+            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="text-2xl">{selectedMatch.teamA.flag}</span>
+                  <span className="text-2xl sm:text-3xl font-black text-white tracking-tight">
+                    {selectedMatch.teamA.score}
+                  </span>
+                  <span className="text-sm font-mono text-cyan-400 font-bold bg-cyan-950/80 px-2 py-0.5 rounded border border-cyan-500/30">
+                    {selectedMatch.teamA.overs} ov
+                  </span>
                 </div>
+                <p className="text-xs font-semibold text-clash-gold mt-1">
+                  {selectedMatch.statusText}
+                </p>
+              </div>
 
-                {/* Over-by-Over Recent Balls Timeline */}
-                <div className="mt-3 pt-3 border-t border-clash-border/50 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[11px] font-mono font-bold text-clash-muted uppercase">
-                      Current Over:
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      {selectedMatch.recentBalls.map((b, idx) => {
-                        const isSix = b === "6";
-                        const isFour = b === "4";
-                        const isWicket = b === "W";
-                        const isDot = b === "•";
-
-                        return (
-                          <span
-                            key={idx}
-                            className={`h-7 w-7 rounded-xl flex items-center justify-center font-mono font-black text-xs shadow-md transition-all ${
-                              isSix
-                                ? "bg-gradient-to-br from-purple-500 to-indigo-600 text-white shadow-purple-500/40 ring-2 ring-purple-400"
-                                : isFour
-                                ? "bg-blue-600 text-white shadow-blue-500/30 ring-1 ring-blue-400"
-                                : isWicket
-                                ? "bg-red-600 text-white shadow-red-500/40 ring-2 ring-red-400 animate-bounce"
-                                : isDot
-                                ? "bg-clash-dark text-clash-muted border border-clash-border"
-                                : "bg-clash-green/20 text-clash-green border border-clash-green/40"
-                            }`}
-                          >
-                            {b}
-                          </span>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Active Event Pill */}
-                  {selectedMatch.lastEvent && (
-                    <span
-                      className={`text-[10px] font-mono font-black px-2.5 py-1 rounded-full uppercase tracking-wider ${
-                        selectedMatch.lastEvent === "SIX"
-                          ? "bg-purple-500/20 text-purple-300 border border-purple-500/40 animate-pulse"
-                          : selectedMatch.lastEvent === "FOUR"
-                          ? "bg-blue-500/20 text-blue-300 border border-blue-500/40 animate-pulse"
-                          : selectedMatch.lastEvent === "WICKET"
-                          ? "bg-red-500/20 text-red-300 border border-red-500/40 animate-bounce"
-                          : "bg-clash-dark text-clash-muted border border-clash-border"
-                      }`}
-                    >
-                      {selectedMatch.lastEvent} SCORED
-                    </span>
-                  )}
+              <div className="flex items-center gap-3 font-mono text-xs">
+                <div className="text-left sm:text-right">
+                  <span className="text-clash-muted text-[10px] block">CURRENT RR</span>
+                  <span className="font-extrabold text-white text-sm">
+                    {selectedMatch.currentRunRate}
+                  </span>
                 </div>
-
-                {/* Batsmen & Bowler On-Pitch Stats */}
-                <div className="mt-3 pt-3 border-t border-clash-border/40 grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs font-mono">
-                  {/* Batsmen */}
-                  <div className="space-y-1">
-                    <span className="text-[10px] text-clash-muted uppercase tracking-wider block font-bold">
-                      Batting
+                {selectedMatch.requiredRunRate && (
+                  <div className="text-left sm:text-right border-l border-clash-border pl-3">
+                    <span className="text-clash-muted text-[10px] block">REQUIRED RR</span>
+                    <span className="font-extrabold text-clash-saffron text-sm">
+                      {selectedMatch.requiredRunRate}
                     </span>
-                    {selectedMatch.batsmen.map((bat, idx) => (
-                      <div key={idx} className="flex items-center justify-between text-[11px]">
-                        <span className="text-white flex items-center gap-1 font-semibold truncate max-w-[130px]">
-                          {bat.isStriker && <span className="text-clash-green">▶</span>}
-                          {bat.name}
-                        </span>
-                        <span className="text-clash-muted font-bold">
-                          <strong className="text-white">{bat.runs}*</strong> ({bat.balls}) • SR {bat.strikeRate}
-                        </span>
-                      </div>
-                    ))}
                   </div>
+                )}
+              </div>
+            </div>
 
-                  {/* Current Bowler */}
-                  <div className="space-y-1 sm:border-l sm:border-clash-border/40 sm:pl-3">
-                    <span className="text-[10px] text-clash-muted uppercase tracking-wider block font-bold">
-                      Current Bowler
-                    </span>
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="text-white font-semibold truncate max-w-[130px]">
-                        {selectedMatch.bowler.name}
+            {/* Over-by-Over Recent Balls Timeline */}
+            <div className="mt-3 pt-3 border-t border-clash-border/50 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-mono font-bold text-clash-muted uppercase">
+                  Current Over:
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {selectedMatch.recentBalls.map((b, idx) => {
+                    const isSix = b === "6";
+                    const isFour = b === "4";
+                    const isWicket = b === "W";
+                    const isDot = b === "•";
+
+                    return (
+                      <span
+                        key={idx}
+                        className={`h-7 w-7 rounded-xl flex items-center justify-center font-mono font-black text-xs shadow-md transition-all ${
+                          isSix
+                            ? "bg-gradient-to-br from-purple-500 to-indigo-600 text-white shadow-purple-500/40 ring-2 ring-purple-400"
+                            : isFour
+                            ? "bg-blue-600 text-white shadow-blue-500/30 ring-1 ring-blue-400"
+                            : isWicket
+                            ? "bg-red-600 text-white shadow-red-500/40 ring-2 ring-red-400 animate-bounce"
+                            : isDot
+                            ? "bg-clash-dark text-clash-muted border border-clash-border"
+                            : "bg-clash-green/20 text-clash-green border border-clash-green/40"
+                        }`}
+                      >
+                        {b}
                       </span>
-                      <span className="text-clash-muted font-bold">
-                        <strong className="text-white">{selectedMatch.bowler.wickets}/{selectedMatch.bowler.runs}</strong> ({selectedMatch.bowler.overs} ov)
-                      </span>
-                    </div>
-                    <div className="text-[10px] text-clash-muted">
-                      Economy: {selectedMatch.bowler.economy} rpo
-                    </div>
-                  </div>
+                    );
+                  })}
                 </div>
+              </div>
 
-                {/* Live Commentary Ticker */}
-                <div className="mt-3 pt-2.5 border-t border-clash-border/40 flex items-start gap-2 text-xs">
-                  <Activity className="h-4 w-4 text-cyan-400 shrink-0 mt-0.5 animate-pulse" />
-                  <p className="text-slate-300 text-[11px] leading-relaxed italic">
-                    "{selectedMatch.lastBallCommentary}"
-                  </p>
-                </div>
+              {/* Next Ball Delivery Countdown Alert */}
+              <div className="flex items-center gap-1.5 text-[10px] font-mono text-cyan-300 bg-cyan-950/60 border border-cyan-500/30 px-2.5 py-1 rounded-full">
+                <span className="h-1.5 w-1.5 rounded-full bg-cyan-400 animate-ping" />
+                <span>Next Delivery Incoming (~2s)</span>
+              </div>
+            </div>
+          </div>
+
+          {/* MARKET CATEGORY SELECTOR TABS */}
+          <div className="flex rounded-2xl bg-clash-dark/90 p-1 border border-clash-border/80 mb-5">
+            <button
+              onClick={() => setActiveMarketTab("NEXT_BALL")}
+              className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-1.5 ${
+                activeMarketTab === "NEXT_BALL"
+                  ? "bg-gradient-to-r from-amber-500 to-orange-500 text-white shadow-lg"
+                  : "text-clash-muted hover:text-white"
+              }`}
+            >
+              <Zap className="h-3.5 w-3.5" />
+              <span>Next Ball Action</span>
+              <span className="text-[10px] font-mono bg-black/30 px-1.5 py-0.5 rounded ml-1">
+                Fast 3s
+              </span>
+            </button>
+
+            <button
+              onClick={() => setActiveMarketTab("OVER_RUNS")}
+              className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-1.5 ${
+                activeMarketTab === "OVER_RUNS"
+                  ? "bg-gradient-to-r from-cyan-600 to-blue-600 text-white shadow-lg"
+                  : "text-clash-muted hover:text-white"
+              }`}
+            >
+              <Activity className="h-3.5 w-3.5" />
+              <span>Over Runs (O/U)</span>
+              <span className="text-[10px] font-mono bg-black/30 px-1.5 py-0.5 rounded ml-1">
+                10.5
+              </span>
+            </button>
+
+            <button
+              onClick={() => setActiveMarketTab("MATCH_WINNER")}
+              className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-1.5 ${
+                activeMarketTab === "MATCH_WINNER"
+                  ? "bg-gradient-to-r from-emerald-600 to-green-600 text-white shadow-lg"
+                  : "text-clash-muted hover:text-white"
+              }`}
+            >
+              <Trophy className="h-3.5 w-3.5" />
+              <span>Match Winner</span>
+            </button>
+          </div>
+
+          {/* MARKET 1: NEXT BALL FAST ACTION */}
+          {activeMarketTab === "NEXT_BALL" && (
+            <div className="space-y-3 mb-5">
+              <div className="flex items-center justify-between text-xs font-mono text-slate-300">
+                <span>Select Next Ball Outcome:</span>
+                <span className="text-amber-400 font-bold">
+                  Peer Pool: ${(totalNextBallPool).toLocaleString()}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                {/* Option 1: Dot or Wicket */}
+                <button
+                  onClick={() => setSelectedNextBallOption("DOT_OR_WICKET")}
+                  className={`p-3.5 rounded-2xl border text-left transition-all relative ${
+                    selectedNextBallOption === "DOT_OR_WICKET"
+                      ? "bg-cyan-500/15 border-cyan-400 shadow-[0_0_20px_rgba(6,182,212,0.3)] ring-1 ring-cyan-400"
+                      : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
+                  }`}
+                >
+                  <div className="text-[10px] font-mono uppercase text-slate-400 font-bold">
+                    Tight Delivery
+                  </div>
+                  <div className="text-sm font-extrabold text-white mt-1 flex items-center gap-1.5">
+                    <Target className="h-4 w-4 text-cyan-400" />
+                    <span>Dot or Wicket</span>
+                  </div>
+                  <div className="mt-2 text-xs font-mono font-bold text-cyan-400">
+                    {oddsDotOrWicket}x Return
+                  </div>
+                  <div className="text-[10px] font-mono text-clash-muted mt-0.5">
+                    Pool: ${nextPools.dotOrWicket.toLocaleString()}
+                  </div>
+                </button>
+
+                {/* Option 2: 1 or 2 Runs */}
+                <button
+                  onClick={() => setSelectedNextBallOption("RUNS_1_OR_2")}
+                  className={`p-3.5 rounded-2xl border text-left transition-all relative ${
+                    selectedNextBallOption === "RUNS_1_OR_2"
+                      ? "bg-clash-green/15 border-clash-green shadow-[0_0_20px_rgba(0,231,1,0.3)] ring-1 ring-clash-green"
+                      : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
+                  }`}
+                >
+                  <div className="text-[10px] font-mono uppercase text-slate-400 font-bold">
+                    Running Between
+                  </div>
+                  <div className="text-sm font-extrabold text-white mt-1 flex items-center gap-1.5">
+                    <TrendingUp className="h-4 w-4 text-clash-green" />
+                    <span>1 or 2 Runs</span>
+                  </div>
+                  <div className="mt-2 text-xs font-mono font-bold text-clash-green">
+                    {oddsRuns1or2}x Return
+                  </div>
+                  <div className="text-[10px] font-mono text-clash-muted mt-0.5">
+                    Pool: ${nextPools.runs1or2.toLocaleString()}
+                  </div>
+                </button>
+
+                {/* Option 3: Boundary (4 or 6) */}
+                <button
+                  onClick={() => setSelectedNextBallOption("BOUNDARY")}
+                  className={`p-3.5 rounded-2xl border text-left transition-all relative ${
+                    selectedNextBallOption === "BOUNDARY"
+                      ? "bg-gradient-to-br from-amber-500/20 to-orange-500/20 border-amber-400 shadow-[0_0_20px_rgba(245,158,11,0.3)] ring-1 ring-amber-400"
+                      : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
+                  }`}
+                >
+                  <div className="text-[10px] font-mono uppercase text-amber-300 font-bold flex items-center gap-1">
+                    <Flame className="h-3 w-3 text-amber-400" />
+                    <span>Big Hitting</span>
+                  </div>
+                  <div className="text-sm font-extrabold text-white mt-1 flex items-center gap-1.5">
+                    <Zap className="h-4 w-4 text-yellow-400" />
+                    <span>Boundary (4 or 6)</span>
+                  </div>
+                  <div className="mt-2 text-xs font-mono font-bold text-amber-400">
+                    {oddsBoundary}x Return
+                  </div>
+                  <div className="text-[10px] font-mono text-clash-muted mt-0.5">
+                    Pool: ${nextPools.boundary.toLocaleString()}
+                  </div>
+                </button>
               </div>
             </div>
           )}
 
-          {/* Option Cards: Option A vs Option B */}
-          <div className="grid grid-cols-2 gap-4 mt-5 mb-5">
-            <button
-              onClick={() => setSelectedOption(0)}
-              className={`rounded-2xl p-4 border text-left transition-all relative overflow-hidden ${
-                selectedOption === 0
-                  ? "bg-clash-green/15 border-clash-green shadow-[0_0_20px_rgba(0,231,1,0.25)]"
-                  : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
-              }`}
-            >
-              <div className="text-[10px] font-bold uppercase tracking-wider text-clash-muted">
-                OPTION A
+          {/* MARKET 2: OVER RUNS (O/U 10.5) */}
+          {activeMarketTab === "OVER_RUNS" && (
+            <div className="space-y-3 mb-5">
+              <div className="p-3 rounded-2xl bg-cyan-950/40 border border-cyan-500/30 flex items-center justify-between text-xs font-mono">
+                <div>
+                  <span className="text-slate-400 block text-[10px]">Over Progress</span>
+                  <span className="text-white font-bold">
+                    Ball {overMarket.ballsCompleted} of 6 • Current: {overMarket.currentRuns} Runs
+                  </span>
+                </div>
+                <div className="text-right">
+                  <span className="text-slate-400 block text-[10px]">Target Horizon</span>
+                  <span className="text-cyan-300 font-extrabold">10.5 Runs</span>
+                </div>
               </div>
-              <div className="text-base font-extrabold text-white mt-1 flex items-center gap-1.5">
-                <span>{selectedMatch.teamA.flag}</span>
-                <span>{selectedMatch.teamA.name}</span>
-              </div>
-              <div className="mt-2 text-xs font-mono font-bold text-clash-green">
-                Live Odds: {impliedOddsA}x Return
-              </div>
-              <div className="text-[11px] text-clash-muted mt-0.5 font-mono">
-                Peer Pool: ${selectedMatch.poolA.toLocaleString()} ({percentA}%)
-              </div>
-            </button>
 
-            <button
-              onClick={() => setSelectedOption(1)}
-              className={`rounded-2xl p-4 border text-left transition-all relative overflow-hidden ${
-                selectedOption === 1
-                  ? "bg-blue-500/15 border-blue-500 shadow-[0_0_20px_rgba(59,130,246,0.25)]"
-                  : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
-              }`}
-            >
-              <div className="text-[10px] font-bold uppercase tracking-wider text-clash-muted">
-                OPTION B
+              <div className="grid grid-cols-2 gap-3">
+                <button
+                  onClick={() => setSelectedOverRunsOption("OVER_10_5")}
+                  className={`p-3.5 rounded-2xl border text-left transition-all ${
+                    selectedOverRunsOption === "OVER_10_5"
+                      ? "bg-cyan-500/20 border-cyan-400 shadow-[0_0_20px_rgba(6,182,212,0.3)]"
+                      : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
+                  }`}
+                >
+                  <div className="text-[10px] font-mono uppercase text-slate-400 font-bold">Over Target</div>
+                  <div className="text-base font-extrabold text-white mt-1">OVER 10.5 Runs</div>
+                  <div className="mt-2 text-xs font-mono font-bold text-cyan-400">
+                    {oddsOver}x Return
+                  </div>
+                  <div className="text-[10px] font-mono text-clash-muted mt-0.5">
+                    Pool: ${overMarket.overPool.toLocaleString()}
+                  </div>
+                </button>
+
+                <button
+                  onClick={() => setSelectedOverRunsOption("UNDER_10_5")}
+                  className={`p-3.5 rounded-2xl border text-left transition-all ${
+                    selectedOverRunsOption === "UNDER_10_5"
+                      ? "bg-purple-500/20 border-purple-400 shadow-[0_0_20px_rgba(168,85,247,0.3)]"
+                      : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
+                  }`}
+                >
+                  <div className="text-[10px] font-mono uppercase text-slate-400 font-bold">Under Target</div>
+                  <div className="text-base font-extrabold text-white mt-1">UNDER 10.5 Runs</div>
+                  <div className="mt-2 text-xs font-mono font-bold text-purple-400">
+                    {oddsUnder}x Return
+                  </div>
+                  <div className="text-[10px] font-mono text-clash-muted mt-0.5">
+                    Pool: ${overMarket.underPool.toLocaleString()}
+                  </div>
+                </button>
               </div>
-              <div className="text-base font-extrabold text-white mt-1 flex items-center gap-1.5">
-                <span>{selectedMatch.teamB.flag}</span>
-                <span>{selectedMatch.teamB.name}</span>
-              </div>
-              <div className="mt-2 text-xs font-mono font-bold text-blue-400">
-                Live Odds: {impliedOddsB}x Return
-              </div>
-              <div className="text-[11px] text-clash-muted mt-0.5 font-mono">
-                Peer Pool: ${selectedMatch.poolB.toLocaleString()} ({percentB}%)
-              </div>
-            </button>
-          </div>
+            </div>
+          )}
+
+          {/* MARKET 3: MATCH WINNER */}
+          {activeMarketTab === "MATCH_WINNER" && (
+            <div className="grid grid-cols-2 gap-4 mb-5">
+              <button
+                onClick={() => setSelectedMatchOption(0)}
+                className={`rounded-2xl p-4 border text-left transition-all relative overflow-hidden ${
+                  selectedMatchOption === 0
+                    ? "bg-clash-green/15 border-clash-green shadow-[0_0_20px_rgba(0,231,1,0.25)]"
+                    : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
+                }`}
+              >
+                <div className="text-[10px] font-bold uppercase tracking-wider text-clash-muted">
+                  TEAM A
+                </div>
+                <div className="text-base font-extrabold text-white mt-1 flex items-center gap-1.5">
+                  <span>{selectedMatch.teamA.flag}</span>
+                  <span>{selectedMatch.teamA.name}</span>
+                </div>
+                <div className="mt-2 text-xs font-mono font-bold text-clash-green">
+                  Live Odds: {oddsMatchA}x Return
+                </div>
+                <div className="text-[11px] text-clash-muted mt-0.5 font-mono">
+                  Peer Pool: ${selectedMatch.poolA.toLocaleString()} ({percentA}%)
+                </div>
+              </button>
+
+              <button
+                onClick={() => setSelectedMatchOption(1)}
+                className={`rounded-2xl p-4 border text-left transition-all relative overflow-hidden ${
+                  selectedMatchOption === 1
+                    ? "bg-blue-500/15 border-blue-500 shadow-[0_0_20px_rgba(59,130,246,0.25)]"
+                    : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
+                }`}
+              >
+                <div className="text-[10px] font-bold uppercase tracking-wider text-clash-muted">
+                  TEAM B
+                </div>
+                <div className="text-base font-extrabold text-white mt-1 flex items-center gap-1.5">
+                  <span>{selectedMatch.teamB.flag}</span>
+                  <span>{selectedMatch.teamB.name}</span>
+                </div>
+                <div className="mt-2 text-xs font-mono font-bold text-blue-400">
+                  Live Odds: {oddsMatchB}x Return
+                </div>
+                <div className="text-[11px] text-clash-muted mt-0.5 font-mono">
+                  Peer Pool: ${selectedMatch.poolB.toLocaleString()} ({percentB}%)
+                </div>
+              </button>
+            </div>
+          )}
 
           {/* Live Payout Breakdown Pill */}
           <div className="mb-5 rounded-2xl bg-clash-dark/80 border border-clash-border p-4 flex items-center justify-between text-xs">
             <div>
-              <span className="text-clash-muted block">Selected Position:</span>
-              <span className="font-extrabold text-white">
-                {selectedOption === 0 ? teamAName : teamBName}
-              </span>
+              <span className="text-clash-muted block">Selected Market Position:</span>
+              <span className="font-extrabold text-white">{activeTitle}</span>
             </div>
             <div className="text-right">
-              <span className="text-clash-muted block">Estimated Net Payout:</span>
+              <span className="text-clash-muted block">Estimated Net Return:</span>
               <span className="font-mono text-base font-extrabold text-clash-green">
                 {estimatedReturn} {mode === "demo" ? "DEMO" : "USDT"}{" "}
                 <span className="text-xs text-clash-muted font-normal">(+{estimatedProfit} profit)</span>
@@ -701,112 +1061,135 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss, onDemoRe
             {isBetPending || isConfirming ? (
               <Loader2 className="h-5 w-5 animate-spin" />
             ) : (
-              <Trophy className="h-5 w-5" />
+              <Zap className="h-5 w-5" />
             )}
             <span>
               {isBetPending
                 ? "Confirm in Wallet..."
                 : isConfirming
                 ? "Confirming on Blockchain..."
-                : `Place Bet on ${selectedOption === 0 ? teamAName : teamBName} (${wager} ${mode === "demo" ? "DEMO" : "USDT"})`}
+                : `Place Bet on ${activeTitle} (${wager} ${mode === "demo" ? "DEMO" : "USDT"})`}
             </span>
           </button>
 
-          {/* Active Bet Slips & Live Settlement Simulator */}
-          {userBets.length > 0 && (
+          {/* Active Bet Slips (Autonomous Resolution) */}
+          {activeBets.length > 0 && (
             <div className="mt-6 border-t border-clash-border/70 pt-5">
               <h4 className="text-xs font-extrabold uppercase tracking-wider text-clash-muted mb-3 flex items-center justify-between">
-                <span>Your Active Cricket Bets ({userBets.length})</span>
-                <span className="text-clash-green font-mono text-[11px]">Provably Fair Peer Settlement</span>
+                <span className="flex items-center gap-1.5 text-white">
+                  <span className="h-2 w-2 rounded-full bg-amber-400 animate-ping" />
+                  <span>Awaiting Live Ball Delivery ({activeBets.length})</span>
+                </span>
+                <span className="text-clash-green font-mono text-[11px]">
+                  Autonomous Hawk-Eye Settlement
+                </span>
               </h4>
+
               <div className="flex flex-col gap-3">
-                {userBets.map((b) => (
+                {activeBets.map((b) => (
                   <div
                     key={b.id}
-                    className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-clash-subtle border border-clash-border p-3.5"
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-cyan-950/30 border border-cyan-500/30 p-3.5"
                   >
                     <div>
                       <div className="flex items-center gap-2">
-                        <span className="text-xs font-bold text-white">{b.matchTitle}</span>
-                        <span
-                          className={`text-[10px] font-mono px-2 py-0.5 rounded-full font-bold ${
-                            b.status === "ACTIVE"
-                              ? "bg-amber-500/20 text-amber-400 border border-amber-500/30"
-                              : b.status === "WON"
-                              ? "bg-clash-green/20 text-clash-green border border-clash-green/30"
-                              : "bg-red-500/20 text-red-400 border border-red-500/30"
-                          }`}
-                        >
-                          {b.status}
+                        <span className="text-xs font-bold text-white">{b.subOptionTitle}</span>
+                        <span className="text-[10px] font-mono px-2 py-0.5 rounded-full font-bold bg-amber-500/20 text-amber-400 border border-amber-500/30 flex items-center gap-1">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          <span>RESOLVING ON NEXT BALL</span>
                         </span>
                       </div>
                       <div className="text-[11px] text-clash-muted mt-1 font-mono">
-                        Backed: <strong className="text-white">{b.teamChosen}</strong> • Stake: {b.wager} DEMO @ {b.odds.toFixed(2)}x (Est. Return: {b.potentialPayout} DEMO)
+                        Stake: <strong className="text-white">{b.wager} DEMO</strong> @ {b.odds.toFixed(2)}x (Est. Return: {b.potentialPayout} DEMO)
                       </div>
                     </div>
 
-                    {b.status === "ACTIVE" && (
-                      <div className="flex items-center gap-2">
-                        <button
-                          onClick={() => handleCancelCricketBet(b.id)}
-                          className="flex items-center gap-1 rounded-xl bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 px-3 py-1.5 text-xs font-bold text-red-400 transition-all hover:border-red-500"
-                          title="Cancel active cricket bet and receive 100% full refund immediately"
-                        >
-                          <XCircle className="h-3.5 w-3.5" />
-                          <span>Cancel Bet</span>
-                        </button>
-
-                        <button
-                          onClick={() => handleSimulateResult(b.id)}
-                          disabled={resolvingBetId === b.id}
-                          className="flex items-center gap-1.5 rounded-xl bg-clash-saffron/20 hover:bg-clash-saffron/30 border border-clash-saffron/40 px-3 py-1.5 text-xs font-bold text-clash-saffron transition-all"
-                        >
-                          {resolvingBetId === b.id ? (
-                            <>
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              <span>Resolving Over...</span>
-                            </>
-                          ) : (
-                            <>
-                              <Flame className="h-3.5 w-3.5" />
-                              <span>Simulate Result</span>
-                            </>
-                          )}
-                        </button>
-                      </div>
-                    )}
+                    <button
+                      onClick={() => handleCancelCricketBet(b.id)}
+                      className="flex items-center gap-1 rounded-xl bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 px-3 py-1.5 text-xs font-bold text-red-400 transition-all hover:border-red-500"
+                      title="Cancel active cricket bet and receive 100% full refund immediately"
+                    >
+                      <XCircle className="h-3.5 w-3.5" />
+                      <span>Cancel Bet (Refund)</span>
+                    </button>
                   </div>
                 ))}
               </div>
             </div>
           )}
 
-          <p className="mt-4 text-center text-xs text-clash-muted">
-            🛡️ <span className="font-semibold text-white">Rain Washout Protection:</span> In case of match abandonment, the contract issues 100% full refunds automatically with zero deductions.
-          </p>
+          {/* Settled Bets History */}
+          {settledBets.length > 0 && (
+            <div className="mt-6 border-t border-clash-border/70 pt-5">
+              <h4 className="text-xs font-extrabold uppercase tracking-wider text-clash-muted mb-3 flex items-center justify-between">
+                <span className="flex items-center gap-1.5">
+                  <History className="h-3.5 w-3.5 text-slate-400" />
+                  <span>Settled Live Deliveries ({settledBets.length})</span>
+                </span>
+                <span className="text-slate-400 font-mono text-[10px]">Provably Verified Feed</span>
+              </h4>
+
+              <div className="flex flex-col gap-2 max-h-56 overflow-y-auto pr-1">
+                {settledBets.map((b) => (
+                  <div
+                    key={b.id}
+                    className={`flex items-center justify-between p-3 rounded-xl border text-xs font-mono ${
+                      b.status === "WON"
+                        ? "bg-emerald-950/40 border-emerald-500/40 text-emerald-300"
+                        : "bg-clash-dark/60 border-clash-border/50 text-slate-400"
+                    }`}
+                  >
+                    <div>
+                      <div className="font-bold flex items-center gap-1.5">
+                        <span
+                          className={`text-[9px] px-1.5 py-0.5 rounded font-black ${
+                            b.status === "WON" ? "bg-emerald-500 text-black" : "bg-red-500/30 text-red-400"
+                          }`}
+                        >
+                          {b.status}
+                        </span>
+                        <span>{b.subOptionTitle}</span>
+                      </div>
+                      <div className="text-[10px] text-slate-400 mt-0.5">{b.resolutionNote}</div>
+                    </div>
+
+                    <div className="text-right">
+                      <div className="font-bold">
+                        {b.status === "WON" ? `+${b.potentialPayout.toFixed(1)} DEMO` : `-${b.wager} DEMO`}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Zero-House-Risk Guarantee & Mathematical Proof */}
           <div className="mt-5 rounded-2xl border border-clash-border/70 bg-clash-dark/90 p-4">
             <div className="flex items-center justify-between mb-2">
               <div className="flex items-center gap-1.5 text-xs font-bold text-white">
                 <ShieldCheck className="h-4 w-4 text-clash-green" />
-                <span>Zero-House-Risk Invariant (Parimutuel Pool)</span>
+                <span>Zero-House-Risk Invariant (Parimutuel Peer AMM)</span>
               </div>
               <span className="text-[10px] font-mono text-clash-green bg-clash-green/10 border border-clash-green/30 px-2 py-0.5 rounded-full font-bold">
                 House Exposure: $0.00
               </span>
             </div>
             <p className="text-xs text-clash-muted leading-relaxed mb-3">
-              What happens if 90% of bettors pick the winning team? <strong className="text-white">The house NEVER pays out of pocket.</strong> The total prize pool is mathematically locked to what users deposited minus a 5% rake. If 90% bet on Team B, they simply split the remaining 10% pool—odds dynamically self-adjust to 1.05x. Total payout never exceeds deposits.
+              Every market in Clash99 operates under strict mathematical peer parimutuel pools. Winners split the losing stakes proportional to their deposit minus a flat 5% protocol fee. <strong className="text-white">The house never acts as counterparty</strong>, and all delivery outcomes resolve directly from verified match telemetry.
             </p>
             <div className="grid grid-cols-3 gap-2 rounded-xl bg-clash-card p-2.5 text-center text-[11px] font-mono border border-clash-border/40">
               <div>
-                <span className="text-clash-muted block text-[10px]">Total Pool</span>
-                <span className="font-bold text-white">${totalPool.toLocaleString()}</span>
+                <span className="text-clash-muted block text-[10px]">Active Pool</span>
+                <span className="font-bold text-white">
+                  ${(activeMarketTab === "NEXT_BALL" ? totalNextBallPool : activeMarketTab === "OVER_RUNS" ? totalOverPool : totalMatchPool).toLocaleString()}
+                </span>
               </div>
               <div>
-                <span className="text-clash-muted block text-[10px]">Guaranteed Fee (5%)</span>
-                <span className="font-bold text-clash-saffron">${(totalPool * 0.05).toFixed(0)}</span>
+                <span className="text-clash-muted block text-[10px]">Protocol Fee (5%)</span>
+                <span className="font-bold text-clash-saffron">
+                  ${((activeMarketTab === "NEXT_BALL" ? totalNextBallPool : activeMarketTab === "OVER_RUNS" ? totalOverPool : totalMatchPool) * 0.05).toFixed(0)}
+                </span>
               </div>
               <div>
                 <span className="text-clash-muted block text-[10px]">House Outflow</span>

@@ -21,6 +21,37 @@ export interface CricketBowlerStats {
   economy: number;
 }
 
+export interface DeliveryTelemetry {
+  deliveryId: string;
+  overNumber: number;
+  ballNumber: number;
+  runs: number;
+  isWicket: boolean;
+  isBoundary: boolean;
+  speedKmh: number;
+  pitchLine: "YORKER" | "GOOD_LENGTH" | "SHORT" | "FULL_TOSS";
+  shotZone: "COVER" | "MID_WICKET" | "STRAIGHT" | "FINE_LEG" | "POINT";
+  currentOverRuns: number;
+  eventLabel: "FOUR" | "SIX" | "WICKET" | "SINGLE" | "DOT";
+  commentary: string;
+  timestamp: number;
+}
+
+export interface NextBallPools {
+  dotOrWicket: number;
+  runs1or2: number;
+  boundary: number;
+}
+
+export interface CurrentOverMarket {
+  overNumber: number;
+  targetRuns: number;
+  currentRuns: number;
+  ballsCompleted: number;
+  overPool: number;
+  underPool: number;
+}
+
 export interface CricketMatchFeed {
   id: string;
   contractMatchId: number;
@@ -54,6 +85,9 @@ export interface CricketMatchFeed {
   bowler: CricketBowlerStats;
   lastBallCommentary: string;
   lastEvent?: "FOUR" | "SIX" | "WICKET" | "SINGLE" | "DOT";
+  latestDelivery: DeliveryTelemetry;
+  nextBallPools: NextBallPools;
+  currentOverMarket: CurrentOverMarket;
   poolA: number;
   poolB: number;
   totalVolume: number;
@@ -123,6 +157,34 @@ let matchState: CricketMatchFeed[] = [
     },
     lastBallCommentary: "Starc delivers a searing 146.4 km/h yorker into the pads, Kohli flicks it deftly to deep square leg for a sharp double!",
     lastEvent: "SINGLE",
+    latestDelivery: {
+      deliveryId: "del-17.4-init",
+      overNumber: 18,
+      ballNumber: 4,
+      runs: 2,
+      isWicket: false,
+      isBoundary: false,
+      speedKmh: 146.4,
+      pitchLine: "YORKER",
+      shotZone: "MID_WICKET",
+      currentOverRuns: 7,
+      eventLabel: "SINGLE",
+      commentary: "Starc delivers a searing 146.4 km/h yorker into the pads, Kohli flicks it deftly to deep square leg for a sharp double!",
+      timestamp: Date.now(),
+    },
+    nextBallPools: {
+      dotOrWicket: 420,
+      runs1or2: 480,
+      boundary: 350,
+    },
+    currentOverMarket: {
+      overNumber: 18,
+      targetRuns: 10.5,
+      currentRuns: 7,
+      ballsCompleted: 4,
+      overPool: 620,
+      underPool: 580,
+    },
     poolA: 18450,
     poolB: 14200,
     totalVolume: 32650,
@@ -189,77 +251,39 @@ let matchState: CricketMatchFeed[] = [
     },
     lastBallCommentary: "Bumrah with an unplayable off-cutter, Gaikwad attempts to drive through cover but is beaten by the seam movement!",
     lastEvent: "DOT",
+    latestDelivery: {
+      deliveryId: "del-14.2-init",
+      overNumber: 15,
+      ballNumber: 2,
+      runs: 0,
+      isWicket: false,
+      isBoundary: false,
+      speedKmh: 141.2,
+      pitchLine: "GOOD_LENGTH",
+      shotZone: "POINT",
+      currentOverRuns: 1,
+      eventLabel: "DOT",
+      commentary: "Bumrah with an unplayable off-cutter, Gaikwad attempts to drive through cover but is beaten by the seam movement!",
+      timestamp: Date.now(),
+    },
+    nextBallPools: {
+      dotOrWicket: 510,
+      runs1or2: 430,
+      boundary: 390,
+    },
+    currentOverMarket: {
+      overNumber: 15,
+      targetRuns: 9.5,
+      currentRuns: 1,
+      ballsCompleted: 2,
+      overPool: 490,
+      underPool: 530,
+    },
     poolA: 26400,
     poolB: 23150,
     totalVolume: 49550,
     peerBettorsCount: 682,
     lockTime: "Live in Progress",
-    isLive: true,
-  },
-  {
-    id: "match-micro-over",
-    contractMatchId: 3,
-    tournament: "Live Micro-Predictor • IND vs AUS Over 18",
-    format: "T20",
-    venue: "Melbourne Cricket Ground",
-    status: "LIVE",
-    statusText: "Will Over 18 produce 11 or more runs?",
-    teamA: {
-      name: "Over 10.5 Runs (YES)",
-      shortName: "OVER",
-      flag: "⚡",
-      score: "Current: 7 runs",
-      overs: "4 balls done",
-      isBatting: true,
-    },
-    teamB: {
-      name: "Under 10.5 Runs (NO)",
-      shortName: "UNDER",
-      flag: "🛑",
-      score: "Target: ≤ 10",
-      overs: "2 balls left",
-      isBatting: false,
-    },
-    currentRunRate: 10.5,
-    requiredRunRate: null,
-    targetRuns: 11,
-    partnership: "4 balls remaining",
-    recentBalls: ["1", "4", "•", "2"],
-    batsmen: [
-      {
-        name: "V. Kohli",
-        runs: 68,
-        balls: 44,
-        fours: 6,
-        sixes: 2,
-        strikeRate: 154.5,
-        isStriker: true,
-      },
-      {
-        name: "H. Pandya",
-        runs: 26,
-        balls: 13,
-        fours: 2,
-        sixes: 2,
-        strikeRate: 200.0,
-        isStriker: false,
-      },
-    ],
-    bowler: {
-      name: "M. Starc",
-      overs: "Over 18",
-      maidens: 0,
-      runs: 7,
-      wickets: 0,
-      economy: 10.5,
-    },
-    lastBallCommentary: "2 balls remain in the 18th over! 4 runs needed on the YES pool for parity.",
-    lastEvent: "SINGLE",
-    poolA: 5200,
-    poolB: 4100,
-    totalVolume: 9300,
-    peerBettorsCount: 144,
-    lockTime: "Ends in 45 sec",
     isLive: true,
   },
   {
@@ -320,6 +344,34 @@ let matchState: CricketMatchFeed[] = [
       economy: 0,
     },
     lastBallCommentary: "Pitch report: Firm surface with slight grass covering, ideal for batting with good pace and bounce.",
+    latestDelivery: {
+      deliveryId: "del-pre-match",
+      overNumber: 1,
+      ballNumber: 0,
+      runs: 0,
+      isWicket: false,
+      isBoundary: false,
+      speedKmh: 140,
+      pitchLine: "GOOD_LENGTH",
+      shotZone: "STRAIGHT",
+      currentOverRuns: 0,
+      eventLabel: "DOT",
+      commentary: "Match starting soon at Lord's Ground.",
+      timestamp: Date.now(),
+    },
+    nextBallPools: {
+      dotOrWicket: 300,
+      runs1or2: 300,
+      boundary: 300,
+    },
+    currentOverMarket: {
+      overNumber: 1,
+      targetRuns: 8.5,
+      currentRuns: 0,
+      ballsCompleted: 0,
+      overPool: 350,
+      underPool: 350,
+    },
     poolA: 11200,
     poolB: 9800,
     totalVolume: 21000,
@@ -330,15 +382,17 @@ let matchState: CricketMatchFeed[] = [
 ];
 
 let lastTickTime = Date.now();
+let deliveryCounter = 100;
 
 // Advance real-time cricket simulation
 function tickCricketSimulation() {
   const now = Date.now();
-  // Update state every 2 seconds
-  if (now - lastTickTime < 1800) {
+  // Update state every 2.4 seconds
+  if (now - lastTickTime < 2400) {
     return;
   }
   lastTickTime = now;
+  deliveryCounter += 1;
 
   // Simulate India vs Australia match ball advancement
   const indMatch = matchState.find((m) => m.id === "match-ind-aus");
@@ -355,32 +409,49 @@ function tickCricketSimulation() {
 
     let runsScored = 0;
     let eventType: "FOUR" | "SIX" | "WICKET" | "SINGLE" | "DOT" = "DOT";
+    let speedKmh = +(138 + Math.random() * 14).toFixed(1);
+    let pitchLine: "YORKER" | "GOOD_LENGTH" | "SHORT" | "FULL_TOSS" = "GOOD_LENGTH";
+    let shotZone: "COVER" | "MID_WICKET" | "STRAIGHT" | "FINE_LEG" | "POINT" = "COVER";
 
     if (outcome === "4") {
       runsScored = 4;
       eventType = "FOUR";
+      pitchLine = "FULL_TOSS";
+      shotZone = "COVER";
       indMatch.batsmen[0].fours += 1;
-      indMatch.lastBallCommentary = "CRACK! Short and wide outside off, carved powerfully through extra cover for a boundary! What a shot!";
+      indMatch.lastBallCommentary = "CRACK! Slices through cover for a boundary! What a shot!";
     } else if (outcome === "6") {
       runsScored = 6;
       eventType = "SIX";
+      pitchLine = "SHORT";
+      shotZone = "MID_WICKET";
       indMatch.batsmen[0].sixes += 1;
-      indMatch.lastBallCommentary = "DISPATCHED INTO THE STANDS! Maximum! Clean strike over long-on, sending the MCG crowd into delirium!";
+      indMatch.lastBallCommentary = "DISPATCHED INTO THE STANDS! Maximum over mid-wicket into the MCG crowd!";
     } else if (outcome === "W") {
       runsScored = 0;
       eventType = "WICKET";
+      pitchLine = "YORKER";
+      shotZone = "STRAIGHT";
       indMatch.bowler.wickets += 1;
-      indMatch.lastBallCommentary = "TIMBER! Starc rattles the stumps with a toe-crushing 149 km/h yorker! Huge breakthrough for Australia!";
+      indMatch.lastBallCommentary = "TIMBER! Starc rattles the stumps with a toe-crushing yorker! Huge wicket!";
     } else if (outcome === "1") {
       runsScored = 1;
       eventType = "SINGLE";
-      indMatch.lastBallCommentary = "Pushed into the gap at mid-wicket for a sensible single to rotate the strike.";
+      pitchLine = "GOOD_LENGTH";
+      shotZone = "MID_WICKET";
+      indMatch.lastBallCommentary = "Pushed softly into the gap at mid-wicket for a sharp single.";
     } else if (outcome === "2") {
       runsScored = 2;
       eventType = "SINGLE";
-      indMatch.lastBallCommentary = "Worked softly into deep backward square, exceptional running between the wickets converts one into two!";
+      pitchLine = "GOOD_LENGTH";
+      shotZone = "FINE_LEG";
+      indMatch.lastBallCommentary = "Worked into deep backward square, brilliant running converts one into two!";
     } else {
-      indMatch.lastBallCommentary = "Beaten by the bounce! Good length ball outside off, swinging away past the edge.";
+      runsScored = 0;
+      eventType = "DOT";
+      pitchLine = "GOOD_LENGTH";
+      shotZone = "POINT";
+      indMatch.lastBallCommentary = "Beaten by the bounce! Good length ball outside off, swung past the edge.";
     }
 
     indMatch.lastEvent = eventType;
@@ -399,6 +470,29 @@ function tickCricketSimulation() {
     const newWkts = outcome === "W" ? parseInt(scoreWkts, 10) + 1 : parseInt(scoreWkts, 10);
     indMatch.teamA.score = `${newRuns}/${newWkts}`;
 
+    // Update Over Market runs
+    indMatch.currentOverMarket.currentRuns += runsScored;
+    indMatch.currentOverMarket.ballsCompleted = ball;
+
+    // Delivery telemetry object for instant autonomous bet settlement
+    const currentDelivery: DeliveryTelemetry = {
+      deliveryId: `del-${ov}.${ball}-${deliveryCounter}`,
+      overNumber: ov + 1,
+      ballNumber: ball,
+      runs: runsScored,
+      isWicket: outcome === "W",
+      isBoundary: runsScored === 4 || runsScored === 6,
+      speedKmh,
+      pitchLine,
+      shotZone,
+      currentOverRuns: indMatch.currentOverMarket.currentRuns,
+      eventLabel: eventType,
+      commentary: indMatch.lastBallCommentary,
+      timestamp: Date.now(),
+    };
+    indMatch.latestDelivery = currentDelivery;
+
+    // Strike rotation & over completion
     if (ball >= 6) {
       ov += 1;
       ball = 0;
@@ -408,6 +502,16 @@ function tickCricketSimulation() {
       const temp = indMatch.batsmen[0];
       indMatch.batsmen[0] = indMatch.batsmen[1];
       indMatch.batsmen[1] = temp;
+
+      // Reset over market for the new over!
+      indMatch.currentOverMarket = {
+        overNumber: ov + 1,
+        targetRuns: 10.5,
+        currentRuns: 0,
+        ballsCompleted: 0,
+        overPool: Math.floor(Math.random() * 200) + 500,
+        underPool: Math.floor(Math.random() * 200) + 500,
+      };
     }
 
     indMatch.teamA.overs = `${ov}.${ball}`;
@@ -420,13 +524,20 @@ function tickCricketSimulation() {
     indMatch.requiredRunRate = +((needed / ballsRemaining) * 6).toFixed(2);
     indMatch.statusText = `India require ${needed} runs in ${ballsRemaining} balls to win`;
 
-    // Push into recent balls (keep last 6)
+    // Push into recent balls (keep last 7)
     indMatch.recentBalls.push(outcome);
     if (indMatch.recentBalls.length > 7) {
       indMatch.recentBalls.shift();
     }
 
-    // Dynamic peer orders: live liquidity reacts to match flow
+    // Dynamic peer orders for Next Ball Pools
+    indMatch.nextBallPools = {
+      dotOrWicket: Math.floor(Math.random() * 150) + 380,
+      runs1or2: Math.floor(Math.random() * 150) + 420,
+      boundary: Math.floor(Math.random() * 150) + 300,
+    };
+
+    // Dynamic peer orders for Match Pool
     const peerBetAmount = [25, 50, 100, 200][Math.floor(Math.random() * 4)];
     if (runsScored >= 4) {
       indMatch.poolA += peerBetAmount * 2;
@@ -450,9 +561,9 @@ export async function GET() {
       success: true,
       data: matchState,
       telemetry: {
-        networkLatencyMs: Math.floor(Math.random() * 8) + 11, // 11ms - 19ms
+        networkLatencyMs: Math.floor(Math.random() * 6) + 11, // 11ms - 17ms
         fastFeedStatus: "STREAMING_LIVE",
-        nodeLocation: "UltraFast-Edge-Mumbai-MCG",
+        nodeLocation: "UltraFast-Edge-Melbourne-MCG",
         activePeersOnline: 3412,
         syncTimestamp: Date.now(),
       },
@@ -460,7 +571,7 @@ export async function GET() {
     {
       headers: {
         "Cache-Control": "no-store, max-age=0",
-        "X-Data-Stream": "FAST_EDGE_CRICKET_V2",
+        "X-Data-Stream": "FAST_EDGE_CRICKET_V3",
       },
     }
   );
