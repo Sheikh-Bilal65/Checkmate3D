@@ -37,6 +37,14 @@ interface ActiveUserBet {
   amount: number; // Credited stake in pool
 }
 
+interface Star {
+  x: number;
+  y: number;
+  size: number;
+  alpha: number;
+  twinkleSpeed: number;
+}
+
 interface Particle {
   x: number;
   y: number;
@@ -45,6 +53,20 @@ interface Particle {
   alpha: number;
   size: number;
   color: string;
+  decay: number;
+  isSmoke?: boolean;
+}
+
+interface ShrapnelPiece {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  angle: number;
+  vAngle: number;
+  size: number;
+  color: string;
+  alpha: number;
 }
 
 export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemoRefund }: TargetCrashProps) {
@@ -90,6 +112,25 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
   const animationFrameRef = useRef<number | null>(null);
   const startTimeRef = useRef<number>(0);
   const particlesRef = useRef<Particle[]>([]);
+  const starsRef = useRef<Star[]>([]);
+  const shrapnelRef = useRef<ShrapnelPiece[]>([]);
+  const shockwaveRef = useRef<number>(0);
+  const screenShakeRef = useRef<number>(0);
+
+  // Initialize procedural deep-space starfield
+  useEffect(() => {
+    const stars: Star[] = [];
+    for (let i = 0; i < 85; i++) {
+      stars.push({
+        x: Math.random(),
+        y: Math.random(),
+        size: Math.random() * 1.8 + 0.6,
+        alpha: Math.random() * 0.7 + 0.3,
+        twinkleSpeed: Math.random() * 0.003 + 0.001,
+      });
+    }
+    starsRef.current = stars;
+  }, []);
 
   // Countdown timer loop with dynamic peer order flow
   useEffect(() => {
@@ -154,9 +195,12 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
     runRocketFlight(generatedCrash);
   };
 
-  // 60FPS Canvas Animation with Thruster Particles
+  // 60FPS Canvas Animation with Realistic Aerospace Craft, Mach Diamonds & Explosion Physics
   const runRocketFlight = (targetCrash: number) => {
     startTimeRef.current = performance.now();
+    shrapnelRef.current = [];
+    shockwaveRef.current = 0;
+    screenShakeRef.current = 0;
 
     const duration = Math.min(6500, Math.max(2200, Math.log(targetCrash) * 2200));
 
@@ -171,7 +215,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
       if (canvas) {
         const ctx = canvas.getContext("2d");
         if (ctx) {
-          drawCanvas(ctx, canvas.width, canvas.height, progress, currentMult, false, targetCrash);
+          drawCanvas(ctx, canvas.width, canvas.height, progress, currentMult, false, targetCrash, time);
         }
       }
 
@@ -179,18 +223,78 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
         animationFrameRef.current = requestAnimationFrame(animate);
       } else {
         setMultiplier(targetCrash);
-        const canvas = canvasRef.current;
-        if (canvas) {
-          const ctx = canvas.getContext("2d");
-          if (ctx) {
-            drawCanvas(ctx, canvas.width, canvas.height, 1, targetCrash, true, targetCrash);
-          }
-        }
-        resolveOutcome(targetCrash);
+        handleCrashImpact(targetCrash, time);
       }
     };
 
     animationFrameRef.current = requestAnimationFrame(animate);
+  };
+
+  // Realistic Crash Sequence: camera trauma shake, shrapnel dispersion, fireball shockwave
+  const handleCrashImpact = (finalCrash: number, impactTime: number) => {
+    screenShakeRef.current = 14;
+    shockwaveRef.current = 2;
+
+    const canvas = canvasRef.current;
+    const width = canvas?.width || 900;
+    const height = canvas?.height || 360;
+    const startX = 40;
+    const startY = height - 40;
+    const endX = startX + 1 * (width - 140);
+    const endY = startY - Math.pow(1, 1.6) * (height - 100);
+
+    // Spawn 28 high-velocity metallic shrapnel debris
+    const shrapnel: ShrapnelPiece[] = [];
+    for (let i = 0; i < 28; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const speed = Math.random() * 8 + 3;
+      shrapnel.push({
+        x: endX,
+        y: endY,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed - 1.5,
+        angle: Math.random() * Math.PI * 2,
+        vAngle: (Math.random() - 0.5) * 0.45,
+        size: Math.random() * 5 + 3,
+        color: ["#F8FAFC", "#94A3B8", "#F97316", "#EF4444", "#334155", "#FDE047"][Math.floor(Math.random() * 6)],
+        alpha: 1,
+      });
+    }
+    shrapnelRef.current = shrapnel;
+
+    // Spawn 45 intense blast embers & smoke
+    for (let i = 0; i < 45; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const speed = Math.random() * 6 + 1.5;
+      particlesRef.current.push({
+        x: endX,
+        y: endY,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        alpha: 1,
+        size: Math.random() * 6 + 3,
+        color: Math.random() > 0.4 ? "#F97316" : Math.random() > 0.5 ? "#FDE047" : "#EF4444",
+        decay: Math.random() * 0.025 + 0.015,
+        isSmoke: Math.random() > 0.6,
+      });
+    }
+
+    // Keep post-crash explosion animation rendering smoothly for 800ms
+    const postCrashStart = performance.now();
+    const animateExplosion = (postTime: number) => {
+      const elapsedPost = postTime - postCrashStart;
+      const ctx = canvas?.getContext("2d");
+      if (ctx && canvas) {
+        drawCanvas(ctx, canvas.width, canvas.height, 1, finalCrash, true, finalCrash, postTime);
+      }
+      if (elapsedPost < 900) {
+        animationFrameRef.current = requestAnimationFrame(animateExplosion);
+      } else {
+        resolveOutcome(finalCrash);
+      }
+    };
+
+    animationFrameRef.current = requestAnimationFrame(animateExplosion);
   };
 
   const resolveOutcome = (finalCrash: number) => {
@@ -242,6 +346,9 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
       setMultiplier(1.0);
       setCrashPoint(null);
       particlesRef.current = [];
+      shrapnelRef.current = [];
+      shockwaveRef.current = 0;
+      screenShakeRef.current = 0;
 
       // Next round pool
       setWeightOver(Math.floor(Math.random() * 200) + 400);
@@ -249,7 +356,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
     }, 5000);
   };
 
-  // Canvas drawing routine with starry background and thruster particles
+  // High-End Aerospace Canvas Drawing Engine
   const drawCanvas = (
     ctx: CanvasRenderingContext2D,
     width: number,
@@ -257,12 +364,53 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
     progress: number,
     currentMult: number,
     isCrashed: boolean,
-    finalCrash: number
+    finalCrash: number,
+    time: number
   ) => {
     ctx.clearRect(0, 0, width, height);
 
-    // Subtle dark space background with grid
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.04)";
+    ctx.save();
+
+    // Camera Screen Shake Trauma Decay
+    if (screenShakeRef.current > 0) {
+      const shakeMag = screenShakeRef.current;
+      const sX = (Math.random() - 0.5) * shakeMag;
+      const sY = (Math.random() - 0.5) * shakeMag;
+      ctx.translate(sX, sY);
+      screenShakeRef.current = Math.max(0, screenShakeRef.current - 0.55);
+    }
+
+    // 1. Deep Space Cosmic Background
+    const bgGrad = ctx.createLinearGradient(0, 0, 0, height);
+    bgGrad.addColorStop(0, "#02040a");
+    bgGrad.addColorStop(0.5, "#060b19");
+    bgGrad.addColorStop(1, "#0a1128");
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(-20, -20, width + 40, height + 40);
+
+    // Subtle cosmic nebula glow
+    const nebulaGrad = ctx.createRadialGradient(width * 0.7, height * 0.3, 10, width * 0.7, height * 0.3, 260);
+    nebulaGrad.addColorStop(0, "rgba(59, 130, 246, 0.08)");
+    nebulaGrad.addColorStop(0.5, "rgba(147, 51, 234, 0.04)");
+    nebulaGrad.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = nebulaGrad;
+    ctx.fillRect(0, 0, width, height);
+
+    // 2. Procedural Twinkling Starfield
+    if (starsRef.current.length > 0) {
+      for (const star of starsRef.current) {
+        const starX = star.x * width;
+        const starY = star.y * height;
+        const twinkle = star.alpha + Math.sin(time * star.twinkleSpeed) * 0.25;
+        ctx.fillStyle = `rgba(255, 255, 255, ${Math.max(0.1, Math.min(1, twinkle))})`;
+        ctx.beginPath();
+        ctx.arc(starX, starY, star.size, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 3. Technical Aerospace Altitude & Telemetry Grid
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.05)";
     ctx.lineWidth = 1;
     for (let x = 0; x < width; x += 60) {
       ctx.beginPath();
@@ -277,54 +425,116 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
       ctx.stroke();
     }
 
-    // Target horizon line (Neon Gold)
-    const targetY = height - 40 - (selectedTarget / Math.max(selectedTarget * 1.4, finalCrash)) * (height - 90);
-    ctx.strokeStyle = "rgba(245, 158, 11, 0.5)";
-    ctx.setLineDash([8, 6]);
-    ctx.lineWidth = 2;
+    // Altitude Grid Markers
+    ctx.fillStyle = "rgba(148, 163, 184, 0.35)";
+    ctx.font = "bold 9px monospace";
+    ctx.fillText("APOGEE: 42,000M", width - 110, 24);
+    ctx.fillText("STRATOSPHERE: 20,000M", width - 130, height * 0.45);
+    ctx.fillText("PAD ELEVATION: 0M", 16, height - 12);
+
+    // 4. Holographic Target Horizon Line (Neon Amber Laser)
+    const targetY = height - 40 - (selectedTarget / Math.max(selectedTarget * 1.4, finalCrash)) * (height - 100);
+    
+    // Outer Laser Glow
+    ctx.strokeStyle = "rgba(245, 158, 11, 0.3)";
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(0, targetY);
+    ctx.lineTo(width, targetY);
+    ctx.stroke();
+
+    // Sharp Core Laser
+    ctx.strokeStyle = "rgba(251, 191, 36, 0.85)";
+    ctx.setLineDash([10, 6]);
+    ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.moveTo(0, targetY);
     ctx.lineTo(width, targetY);
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Target label badge
-    ctx.fillStyle = "#F59E0B";
-    ctx.font = "bold 11px monospace";
-    ctx.fillText(`🎯 TARGET HORIZON: ${selectedTarget.toFixed(2)}x`, 16, targetY - 6);
+    // Target Horizon Badge
+    ctx.fillStyle = "rgba(245, 158, 11, 0.15)";
+    ctx.fillRect(16, targetY - 18, 190, 16);
+    ctx.strokeStyle = "rgba(245, 158, 11, 0.5)";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(16, targetY - 18, 190, 16);
+    ctx.fillStyle = "#FBBF24";
+    ctx.font = "bold 10px monospace";
+    ctx.fillText(`🎯 TARGET LOCK: ${selectedTarget.toFixed(2)}x [HORIZON]`, 22, targetY - 6);
 
-    // Rocket trajectory curve coordinates
+    // 5. Flight Trajectory Curve & Tangent Heading
     const startX = 40;
-    const startY = height - 30;
-    const endX = startX + progress * (width - 120);
-    const endY = startY - Math.pow(progress, 1.6) * (height - 90);
+    const startY = height - 40;
+    const endX = startX + progress * (width - 140);
+    const endY = startY - Math.pow(progress, 1.6) * (height - 100);
 
-    // Add engine flame exhaust particles during flight
-    if (!isCrashed && progress > 0.05 && progress < 1) {
-      for (let i = 0; i < 3; i++) {
+    // Control point for quadratic curve
+    const cpX = startX + (endX - startX) * 0.35;
+    const cpY = startY;
+
+    // Instantaneous tangent angle: derivative of quadratic bezier at t = 1
+    const dx = 2 * (1 - 1) * (cpX - startX) + 2 * 1 * (endX - cpX);
+    const dy = 2 * (1 - 1) * (cpY - startY) + 2 * 1 * (endY - cpY);
+    const flightAngle = Math.atan2(dy, dx);
+
+    // Trajectory Curve Glow
+    const trajGrad = ctx.createLinearGradient(startX, startY, endX, endY);
+    trajGrad.addColorStop(0, "rgba(56, 189, 248, 0)");
+    trajGrad.addColorStop(0.3, "rgba(56, 189, 248, 0.4)");
+    trajGrad.addColorStop(1, isCrashed ? "rgba(239, 68, 68, 0.95)" : "rgba(0, 231, 1, 0.95)");
+
+    // Outer trajectory glow
+    ctx.strokeStyle = isCrashed ? "rgba(239, 68, 68, 0.25)" : "rgba(0, 231, 1, 0.25)";
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.moveTo(startX, startY);
+    ctx.quadraticCurveTo(cpX, cpY, endX, endY);
+    ctx.stroke();
+
+    // Crisp inner core line
+    ctx.strokeStyle = trajGrad;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(startX, startY);
+    ctx.quadraticCurveTo(cpX, cpY, endX, endY);
+    ctx.stroke();
+
+    // 6. Engine Exhaust Smoke & Plasma Sparks System
+    if (!isCrashed && progress > 0.04 && progress < 1) {
+      // Thrust particles shooting backwards along reverse tangent
+      const exhaustAngle = flightAngle + Math.PI;
+      for (let i = 0; i < 4; i++) {
+        const spread = (Math.random() - 0.5) * 0.45;
+        const pSpeed = Math.random() * 5 + 3;
         particlesRef.current.push({
-          x: endX - 10,
-          y: endY + 8,
-          vx: -(Math.random() * 3 + 1),
-          vy: Math.random() * 2 - 1,
+          x: endX - Math.cos(flightAngle) * 16,
+          y: endY - Math.sin(flightAngle) * 16,
+          vx: Math.cos(exhaustAngle + spread) * pSpeed,
+          vy: Math.sin(exhaustAngle + spread) * pSpeed,
           alpha: 1,
           size: Math.random() * 4 + 2,
-          color: Math.random() > 0.5 ? "#FF5722" : "#FFC107",
+          color: Math.random() > 0.4 ? "#FDE047" : Math.random() > 0.5 ? "#F97316" : "#38BDF8",
+          decay: Math.random() * 0.04 + 0.02,
+          isSmoke: Math.random() > 0.7,
         });
       }
     }
 
-    // Update & draw flame particles
+    // Update & Render Particles
     for (let i = particlesRef.current.length - 1; i >= 0; i--) {
       const p = particlesRef.current[i];
       p.x += p.vx;
       p.y += p.vy;
-      p.alpha -= 0.05;
+      p.alpha -= p.decay;
+      if (p.isSmoke) {
+        p.size += 0.25;
+      }
       if (p.alpha <= 0) {
         particlesRef.current.splice(i, 1);
         continue;
       }
-      ctx.fillStyle = p.color;
+      ctx.fillStyle = p.isSmoke ? `rgba(148, 163, 184, ${p.alpha * 0.4})` : p.color;
       ctx.globalAlpha = p.alpha;
       ctx.beginPath();
       ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
@@ -332,29 +542,270 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
       ctx.globalAlpha = 1;
     }
 
-    // Trajectory curve
-    const grad = ctx.createLinearGradient(startX, startY, endX, endY);
-    grad.addColorStop(0, "rgba(0, 231, 1, 0)");
-    grad.addColorStop(1, isCrashed ? "rgba(239, 68, 68, 0.9)" : "rgba(0, 231, 1, 0.9)");
+    // 7. Render Hyper-Realistic Aerospace Rocket OR Explosion Dynamics
+    if (!isCrashed) {
+      drawHyperRealisticAerospaceRocket(ctx, endX, endY, flightAngle, progress, time);
+    } else {
+      drawCrashExplosionSequence(ctx, endX, endY, shockwaveRef, shrapnelRef.current);
+    }
 
-    ctx.strokeStyle = grad;
-    ctx.lineWidth = 4;
+    // 8. Canvas Corner Telemetry Overlay
+    ctx.fillStyle = "rgba(56, 189, 248, 0.8)";
+    ctx.font = "bold 9px monospace";
+    ctx.fillText(`STATUS: ${status === "FLYING" ? "SUPERSONIC ASCENT" : status === "FINISHED" ? "TERMINAL CRASH" : "PAD COUNTDOWN"}`, 16, 20);
+    ctx.fillText(`MACH: ${(progress * 9.4 + 1.2).toFixed(1)} • G-FORCE: +${(progress * 4.2 + 1.1).toFixed(1)}G`, 16, 32);
+
+    ctx.restore();
+  };
+
+  // Procedural Aerospace Craft with Mach Disks & Delta Wings
+  const drawHyperRealisticAerospaceRocket = (
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    angle: number,
+    speedProgress: number,
+    time: number
+  ) => {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(angle);
+
+    // High-speed aerodynamic turbulence vibration
+    const jitter = Math.sin(time * 0.05) * (speedProgress * 0.6);
+    ctx.translate(0, jitter);
+
+    // A. Supersonic Shock Diamonds (Mach Disks) & Afterburner Plume
+    const flameLength = 34 + speedProgress * 42;
+    const flameWidth = 11 + speedProgress * 6;
+
+    // Outer turbulent flame plume (orange-red-yellow gradient)
+    const flameGrad = ctx.createLinearGradient(-16, 0, -16 - flameLength, 0);
+    flameGrad.addColorStop(0, "rgba(255, 255, 255, 0.95)");
+    flameGrad.addColorStop(0.15, "rgba(56, 189, 248, 0.9)");
+    flameGrad.addColorStop(0.4, "rgba(249, 115, 22, 0.85)");
+    flameGrad.addColorStop(0.75, "rgba(220, 38, 38, 0.6)");
+    flameGrad.addColorStop(1, "rgba(220, 38, 38, 0)");
+
+    ctx.fillStyle = flameGrad;
     ctx.beginPath();
-    ctx.moveTo(startX, startY);
-    ctx.quadraticCurveTo(startX + (endX - startX) * 0.4, startY, endX, endY);
+    ctx.moveTo(-15, -flameWidth * 0.5);
+    ctx.quadraticCurveTo(-15 - flameLength * 0.6, -flameWidth * 0.7, -15 - flameLength, 0);
+    ctx.quadraticCurveTo(-15 - flameLength * 0.6, flameWidth * 0.7, -15, flameWidth * 0.5);
+    ctx.closePath();
+    ctx.fill();
+
+    // Core Plasma Jet (intense electric white-cyan beam)
+    const coreGrad = ctx.createLinearGradient(-16, 0, -16 - flameLength * 0.65, 0);
+    coreGrad.addColorStop(0, "#FFFFFF");
+    coreGrad.addColorStop(0.3, "rgba(56, 189, 248, 0.95)");
+    coreGrad.addColorStop(1, "rgba(56, 189, 248, 0)");
+    ctx.fillStyle = coreGrad;
+    ctx.beginPath();
+    ctx.moveTo(-16, -flameWidth * 0.28);
+    ctx.lineTo(-16 - flameLength * 0.65, 0);
+    ctx.lineTo(-16, flameWidth * 0.28);
+    ctx.closePath();
+    ctx.fill();
+
+    // Mach Shock Diamonds (pulsing supersonic expansion rings)
+    for (let i = 0; i < 4; i++) {
+      const dX = -20 - i * (flameLength * 0.22);
+      const dSize = Math.max(1.5, 4.5 - i * 0.8);
+      ctx.fillStyle = i === 0 ? "rgba(255, 255, 255, 0.95)" : "rgba(56, 189, 248, 0.85)";
+      ctx.beginPath();
+      ctx.moveTo(dX, 0);
+      ctx.lineTo(dX - dSize, -dSize * 0.7);
+      ctx.lineTo(dX - dSize * 2, 0);
+      ctx.lineTo(dX - dSize, dSize * 0.7);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // B. Engine Bell Nozzle (heat-treated alloy)
+    ctx.fillStyle = "#334155";
+    ctx.beginPath();
+    ctx.moveTo(-11, -5);
+    ctx.lineTo(-16, -7);
+    ctx.lineTo(-16, 7);
+    ctx.lineTo(-11, 5);
+    ctx.closePath();
+    ctx.fill();
+
+    // Glowing orange nozzle lip
+    ctx.strokeStyle = "#F97316";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(-16, -7);
+    ctx.lineTo(-16, 7);
     ctx.stroke();
 
-    // Rocket or Explosion icon
-    if (!isCrashed) {
+    // C. Swept Delta Wings (Titanium & Carbon Fiber)
+    const wingGrad = ctx.createLinearGradient(-10, 0, -5, 18);
+    wingGrad.addColorStop(0, "#475569");
+    wingGrad.addColorStop(0.5, "#334155");
+    wingGrad.addColorStop(1, "#1E293B");
+
+    ctx.fillStyle = wingGrad;
+    // Port Wing
+    ctx.beginPath();
+    ctx.moveTo(-2, 5);
+    ctx.lineTo(-14, 18);
+    ctx.lineTo(-8, 18);
+    ctx.lineTo(6, 6);
+    ctx.closePath();
+    ctx.fill();
+
+    // Starboard Wing
+    ctx.beginPath();
+    ctx.moveTo(-2, -5);
+    ctx.lineTo(-14, -18);
+    ctx.lineTo(-8, -18);
+    ctx.lineTo(6, -6);
+    ctx.closePath();
+    ctx.fill();
+
+    // Wing Leading Edge Highlights
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.4)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(6, 6);
+    ctx.lineTo(-14, 18);
+    ctx.moveTo(6, -6);
+    ctx.lineTo(-14, -18);
+    ctx.stroke();
+
+    // Wingtip Navigation Strobe LEDs
+    const strobePhase = Math.sin(time * 0.015) > 0;
+    // Port Strobe (Red)
+    ctx.fillStyle = strobePhase ? "#EF4444" : "#7F1D1D";
+    ctx.beginPath();
+    ctx.arc(-13, 18, 2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Starboard Strobe (Green)
+    ctx.fillStyle = strobePhase ? "#22C55E" : "#14532D";
+    ctx.beginPath();
+    ctx.arc(-13, -18, 2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // D. Main Fuselage Body (Tapered Aerospace Cylinder)
+    const bodyGrad = ctx.createLinearGradient(0, -7, 0, 7);
+    bodyGrad.addColorStop(0, "#F8FAFC"); // Top highlight
+    bodyGrad.addColorStop(0.35, "#CBD5E1");
+    bodyGrad.addColorStop(0.7, "#64748B");
+    bodyGrad.addColorStop(1, "#1E293B"); // Shadow underside
+
+    ctx.fillStyle = bodyGrad;
+    ctx.beginPath();
+    ctx.moveTo(-13, -6);
+    ctx.lineTo(8, -6);
+    // Aerodynamic Parabolic Nosecone
+    ctx.bezierCurveTo(18, -5, 26, -1, 30, 0);
+    ctx.bezierCurveTo(26, 1, 18, 5, 8, 6);
+    ctx.lineTo(-13, 6);
+    ctx.closePath();
+    ctx.fill();
+
+    // Seam lines & rivets
+    ctx.strokeStyle = "rgba(15, 23, 42, 0.4)";
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    ctx.moveTo(-5, -6);
+    ctx.lineTo(-5, 6);
+    ctx.moveTo(3, -6);
+    ctx.lineTo(3, 6);
+    ctx.stroke();
+
+    // Ceramic Thermal Nosecap
+    ctx.fillStyle = "#0F172A";
+    ctx.beginPath();
+    ctx.moveTo(22, -3);
+    ctx.bezierCurveTo(25, -2, 28, -0.5, 30, 0);
+    ctx.bezierCurveTo(28, 0.5, 25, 2, 22, 3);
+    ctx.closePath();
+    ctx.fill();
+
+    // E. Avionics Cockpit Canopy (Tinted Electric Azure Glass)
+    const canopyGrad = ctx.createLinearGradient(7, -3, 17, 3);
+    canopyGrad.addColorStop(0, "#38BDF8");
+    canopyGrad.addColorStop(0.5, "#0284C7");
+    canopyGrad.addColorStop(1, "#0369A1");
+
+    ctx.fillStyle = canopyGrad;
+    ctx.beginPath();
+    ctx.moveTo(6, -3);
+    ctx.lineTo(16, -1.5);
+    ctx.quadraticCurveTo(18, 0, 16, 1.5);
+    ctx.lineTo(6, 3);
+    ctx.closePath();
+    ctx.fill();
+
+    // Specular canopy reflection glint
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.9)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(7, -2);
+    ctx.lineTo(15, -1);
+    ctx.stroke();
+
+    ctx.restore();
+  };
+
+  // Explosive Crash Shockwave & Shrapnel Sequence
+  const drawCrashExplosionSequence = (
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    shockwaveRef: React.MutableRefObject<number>,
+    shrapnel: ShrapnelPiece[]
+  ) => {
+    shockwaveRef.current += 3.5;
+    const radius = shockwaveRef.current;
+
+    // Expanding shockwave wavefront rings
+    if (radius < 110) {
+      ctx.strokeStyle = `rgba(239, 68, 68, ${Math.max(0, 1 - radius / 110)})`;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = `rgba(255, 255, 255, ${Math.max(0, 0.8 - radius / 80)})`;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(x, y, radius * 0.7, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Core Nuclear Fireball
+    const fireGrad = ctx.createRadialGradient(x, y, 2, x, y, 38);
+    fireGrad.addColorStop(0, "#FFFFFF");
+    fireGrad.addColorStop(0.2, "#FDE047");
+    fireGrad.addColorStop(0.55, "#F97316");
+    fireGrad.addColorStop(0.85, "#EF4444");
+    fireGrad.addColorStop(1, "rgba(15, 23, 42, 0)");
+
+    ctx.fillStyle = fireGrad;
+    ctx.beginPath();
+    ctx.arc(x, y, 40, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Metallic Wreckage Shrapnel
+    for (const s of shrapnel) {
+      s.x += s.vx;
+      s.y += s.vy;
+      s.vy += 0.15; // Gravity
+      s.angle += s.vAngle;
+      s.alpha = Math.max(0, s.alpha - 0.02);
+
       ctx.save();
-      ctx.translate(endX, endY);
-      ctx.rotate(-0.35);
-      ctx.font = "26px sans-serif";
-      ctx.fillText("🚀", -12, 10);
+      ctx.translate(s.x, s.y);
+      ctx.rotate(s.angle);
+      ctx.fillStyle = s.color;
+      ctx.globalAlpha = s.alpha;
+      ctx.fillRect(-s.size / 2, -s.size / 4, s.size, s.size / 2);
       ctx.restore();
-    } else {
-      ctx.font = "34px sans-serif";
-      ctx.fillText("💥", endX - 16, endY + 12);
     }
   };
 
@@ -620,22 +1071,46 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
           )}
 
           {/* Canvas Rocket Arena */}
-          <div className="relative w-full h-[320px] my-4 overflow-hidden rounded-2xl bg-clash-dark/95 border border-clash-border/40">
-            <canvas ref={canvasRef} width={800} height={320} className="w-full h-full block" />
+          <div className="relative w-full h-[360px] my-4 overflow-hidden rounded-3xl bg-[#02040a] border border-cyan-500/20 shadow-[0_0_35px_rgba(0,0,0,0.85)]">
+            <canvas ref={canvasRef} width={900} height={360} className="w-full h-full block" />
 
             {/* Live Multiplier Overlay */}
             <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
-              <div className="text-5xl sm:text-6xl font-black font-mono tracking-tight text-white drop-shadow-md">
+              <div
+                className={`text-6xl sm:text-7xl font-black font-mono tracking-tight transition-all duration-150 ${
+                  status === "FINISHED"
+                    ? "text-red-500 drop-shadow-[0_0_35px_rgba(239,68,68,0.9)]"
+                    : multiplier >= 3.0
+                    ? "text-amber-400 drop-shadow-[0_0_30px_rgba(251,191,36,0.8)]"
+                    : multiplier >= selectedTarget
+                    ? "text-clash-green drop-shadow-[0_0_25px_rgba(0,231,1,0.7)]"
+                    : "text-cyan-400 drop-shadow-[0_0_20px_rgba(56,189,248,0.6)]"
+                }`}
+              >
                 {multiplier.toFixed(2)}x
               </div>
-              <div className="text-xs uppercase tracking-widest font-bold mt-1 text-clash-gold">
-                {status === "FLYING" ? `TARGET: ${selectedTarget.toFixed(2)}x` : status === "FINISHED" ? `CRASHED AT ${multiplier.toFixed(2)}x` : "PARIMUTUEL PEER POOL"}
+              
+              <div className="text-xs uppercase tracking-widest font-mono font-bold mt-1 text-clash-gold flex items-center gap-1.5">
+                {status === "FLYING" ? (
+                  <span className="flex items-center gap-1.5 text-cyan-400 font-mono bg-cyan-950/60 px-3 py-1 rounded-full border border-cyan-500/40 shadow-[0_0_15px_rgba(56,189,248,0.3)]">
+                    <span className="h-2 w-2 rounded-full bg-cyan-400 animate-ping" />
+                    TARGET HORIZON: {selectedTarget.toFixed(2)}x
+                  </span>
+                ) : status === "FINISHED" ? (
+                  <span className="text-red-400 font-mono bg-red-950/60 px-3 py-1 rounded-full border border-red-500/40">
+                    CRASHED AT {multiplier.toFixed(2)}x
+                  </span>
+                ) : (
+                  <span className="text-clash-gold font-mono bg-clash-dark/80 px-3 py-1 rounded-full border border-clash-border">
+                    100% PARIMUTUEL ESCROW • READY
+                  </span>
+                )}
               </div>
 
               {lastWon !== null && status === "FINISHED" && (
                 <div
-                  className={`mt-3 flex items-center gap-2 rounded-2xl px-5 py-2 text-sm font-extrabold border shadow-lg pointer-events-auto ${
-                    lastWon ? "bg-clash-green/20 border-clash-green text-clash-green" : "bg-red-500/20 border-red-500 text-red-400"
+                  className={`mt-4 flex items-center gap-2 rounded-2xl px-6 py-2.5 text-sm font-extrabold border shadow-2xl pointer-events-auto backdrop-blur-md ${
+                    lastWon ? "bg-clash-green/20 border-clash-green text-clash-green shadow-[0_0_30px_rgba(0,231,1,0.3)]" : "bg-red-500/20 border-red-500 text-red-400 shadow-[0_0_30px_rgba(239,68,68,0.3)]"
                   }`}
                 >
                   {lastWon ? (
