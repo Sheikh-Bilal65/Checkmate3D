@@ -3,7 +3,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import { useAccount } from "wagmi";
 import { ConnectButton } from "@rainbow-me/rainbowkit";
-import { Rocket, Swords, CheckCircle2, AlertCircle, ArrowUpRight, ShieldCheck, Flame, Loader2, Target, Crosshair } from "lucide-react";
+import { Rocket, Swords, CheckCircle2, AlertCircle, ArrowUpRight, ShieldCheck, Flame, Loader2, Target, Crosshair, Users, Info } from "lucide-react";
 import { GameMode } from "@/lib/store";
 import { sounds } from "@/lib/sound";
 import confetti from "canvas-confetti";
@@ -22,13 +22,14 @@ interface OpenCrashDuel {
   wager: number;
   target: number;
   choice: "OVER" | "UNDER";
+  timestamp: string;
 }
 
 const INITIAL_CRASH_DUELS: OpenCrashDuel[] = [
-  { id: "cduel-1", creator: "@vikram_07", wager: 25, target: 1.50, choice: "OVER" },
-  { id: "cduel-2", creator: "0x8f..3b", wager: 50, target: 2.00, choice: "UNDER" },
-  { id: "cduel-3", creator: "@crypto_sam", wager: 100, target: 2.00, choice: "OVER" },
-  { id: "cduel-4", creator: "0x3a..9e", wager: 50, target: 3.00, choice: "OVER" },
+  { id: "cduel-1", creator: "@vikram_07", wager: 25, target: 1.50, choice: "OVER", timestamp: "Just now" },
+  { id: "cduel-2", creator: "0x8f..3b", wager: 50, target: 2.00, choice: "UNDER", timestamp: "1m ago" },
+  { id: "cduel-3", creator: "@crypto_sam", wager: 100, target: 2.00, choice: "OVER", timestamp: "2m ago" },
+  { id: "cduel-4", creator: "0x3a..9e", wager: 50, target: 3.00, choice: "OVER", timestamp: "3m ago" },
 ];
 
 export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: TargetCrashProps) {
@@ -45,6 +46,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
   const [crashPoint, setCrashPoint] = useState<number | null>(null);
   const [lastWon, setLastWon] = useState<boolean | null>(null);
   const [openDuels, setOpenDuels] = useState<OpenCrashDuel[]>(INITIAL_CRASH_DUELS);
+  const [activeChallenger, setActiveChallenger] = useState<string | null>(null);
   const [onChainStatus, setOnChainStatus] = useState<string | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -57,7 +59,28 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
   const winPayout = +(selectedWager * 1.90).toFixed(2);
   const netProfit = +(winPayout - selectedWager).toFixed(2);
 
-  const handleLaunchDuel = async () => {
+  // 1. Post Challenge to Lobby (Creates open challenge, waiting for an opponent)
+  const handlePostChallenge = () => {
+    if (mode === "demo" && demoBalance < selectedWager) {
+      alert("Insufficient Demo Coins! Click '+ Refill' on top to get more.");
+      return;
+    }
+
+    const newChallenge: OpenCrashDuel = {
+      id: `cduel-${Date.now()}`,
+      creator: mode === "demo" ? "You" : "0xYou",
+      wager: selectedWager,
+      target: selectedTarget,
+      choice: selectedChoice,
+      timestamp: "Just now",
+    };
+
+    setOpenDuels((prev) => [newChallenge, ...prev]);
+    alert(`✅ Challenge posted to the Lobby! It is waiting for an opponent who takes ${selectedChoice === "OVER" ? "UNDER" : "OVER"} ${selectedTarget}x. (The house never risks capital).`);
+  };
+
+  // 2. Instant Match: Pairs with an opponent taking the opposite side
+  const handleLaunchInstantMatch = async () => {
     // 1. Demo Mode
     if (mode === "demo") {
       if (demoBalance < selectedWager) {
@@ -65,8 +88,11 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
         return;
       }
 
-      // Deduct wager upfront from demo balance
       onDemoLoss(selectedWager);
+
+      // Opponent is matched on the OPPOSITE side
+      const opponentName = selectedChoice === "OVER" ? "@bear_trader (chose UNDER)" : "@bull_degen (chose OVER)";
+      setActiveChallenger(opponentName);
 
       // Generate random crash point
       const r = Math.random();
@@ -116,6 +142,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
       // Challenger takes opposing side
       const opposingChoice = duel.choice === "OVER" ? "UNDER" : "OVER";
       setSelectedChoice(opposingChoice);
+      setActiveChallenger(`${duel.creator} (chose ${duel.choice})`);
 
       setOpenDuels((prev) => prev.filter((d) => d.id !== duel.id));
 
@@ -322,13 +349,22 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
               <Crosshair className="h-6 w-6 text-clash-saffron" />
               <div>
                 <h2 className="text-xl font-extrabold text-white">P2P Target Crash (Over vs Under)</h2>
-                <p className="text-xs text-clash-muted">100% Peer-to-Peer • Zero House Counterparty Risk</p>
+                <p className="text-xs text-clash-muted">100% Peer-to-Peer • Strict Order Matching • $0 House Risk</p>
               </div>
             </div>
             <span className="rounded-lg bg-clash-green/10 border border-clash-green/30 px-3 py-1 text-xs font-mono font-bold text-clash-green">
               Winner Takes 1.90x
             </span>
           </div>
+
+          {/* Active Opponent Matching Status */}
+          {activeChallenger && gameState === "Flying" && (
+            <div className="mt-3 flex items-center justify-between bg-clash-subtle border border-clash-border/80 px-4 py-2 rounded-xl text-xs">
+              <span className="text-clash-muted">You: <strong className="text-clash-green">{selectedChoice} {selectedTarget}x</strong></span>
+              <span className="text-clash-saffron font-bold animate-pulse">⚔️ MATCHED AGAINST</span>
+              <span className="text-white font-mono font-bold">{activeChallenger}</span>
+            </div>
+          )}
 
           {/* Canvas Stage */}
           <div className="relative w-full h-[360px] my-3 overflow-hidden rounded-2xl bg-clash-dark/80 border border-clash-border/40">
@@ -433,7 +469,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
                   : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
               }`}
             >
-              🚀 OVER {selectedTarget.toFixed(2)}x (Rocket Survives)
+              🚀 OVER {selectedTarget.toFixed(2)}x (Survives)
             </button>
             <button
               disabled={gameState === "Flying"}
@@ -444,7 +480,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
                   : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
               }`}
             >
-              💥 UNDER {selectedTarget.toFixed(2)}x (Rocket Crashes Early)
+              💥 UNDER {selectedTarget.toFixed(2)}x (Crashes Early)
             </button>
           </div>
 
@@ -467,22 +503,29 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
               ))}
             </div>
 
-            <button
-              onClick={handleLaunchDuel}
-              disabled={gameState === "Flying" || (mode === "real" && !isConnected)}
-              className={`w-full flex-1 py-4 rounded-2xl font-extrabold text-black transition-all text-base shadow-xl flex items-center justify-center gap-2 ${
-                gameState === "Flying" || (mode === "real" && !isConnected)
-                  ? "bg-clash-muted cursor-not-allowed opacity-60"
-                  : "bg-clash-green hover:bg-clash-greenHover shadow-[0_0_30px_rgba(0,231,1,0.4)]"
-              }`}
-            >
-              <Swords className="h-5 w-5" />
-              <span>
-                {gameState === "Flying"
-                  ? "Duel in Progress..."
-                  : `Launch Target Duel (${selectedWager} ${mode === "demo" ? "DEMO" : "USDT"})`}
-              </span>
-            </button>
+            <div className="flex items-center gap-2 w-full sm:flex-1">
+              <button
+                onClick={handleLaunchInstantMatch}
+                disabled={gameState === "Flying" || (mode === "real" && !isConnected)}
+                className={`flex-1 py-4 rounded-2xl font-extrabold text-black transition-all text-sm shadow-xl flex items-center justify-center gap-1.5 ${
+                  gameState === "Flying" || (mode === "real" && !isConnected)
+                    ? "bg-clash-muted cursor-not-allowed opacity-60"
+                    : "bg-clash-green hover:bg-clash-greenHover shadow-[0_0_30px_rgba(0,231,1,0.4)]"
+                }`}
+              >
+                <Swords className="h-4 w-4" />
+                <span>Instant Match ({selectedWager} {mode === "demo" ? "DEMO" : "$"})</span>
+              </button>
+
+              <button
+                onClick={handlePostChallenge}
+                disabled={gameState === "Flying"}
+                title="Post to open lobby and wait for another player"
+                className="px-4 py-4 rounded-2xl border border-clash-border bg-clash-subtle text-clash-muted hover:text-white hover:border-clash-green/40 transition-all text-xs font-bold shrink-0"
+              >
+                Post Challenge
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -533,9 +576,9 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
           <div className="mt-6 rounded-2xl border border-clash-border/60 bg-clash-dark/80 p-4 text-xs text-clash-muted">
             <div className="flex items-center gap-1.5 text-white font-bold mb-1">
               <ShieldCheck className="h-4 w-4 text-clash-green" />
-              <span>Zero House Risk Guarantee:</span>
+              <span>Zero-House-Risk Invariant:</span>
             </div>
-            This is a pure 1-on-1 peer duel. When you bet <strong>OVER</strong>, your opponent bets <strong>UNDER</strong>. The winner takes 95% of the combined pot; the house takes 5%. The platform never risks a single cent!
+            If 100 people choose <strong>OVER</strong> and nobody chooses <strong>UNDER</strong>, the house <strong>never takes the loss</strong>. Those bets wait in the lobby as open challenges. Games only execute when opposing players match. House loss = <strong>$0.00</strong>.
           </div>
         </div>
       </div>

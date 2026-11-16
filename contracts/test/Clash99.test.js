@@ -260,5 +260,46 @@ describe("Clash99 Smart Contract Suite", function () {
       const balanceAfter = await ethers.provider.getBalance(playerA.address);
       expect(balanceAfter).to.equal(balanceBefore + betAmount - gasUsed);
     });
+
+    it("Should guarantee ZERO house risk when 99% of pool is on the winning side", async function () {
+      const currentTime = await time.latest();
+      const lockTime = currentTime + 3600;
+
+      // Match: Heavy favorite (9.9 ETH) vs Underdog (0.1 ETH)
+      await parimutuelPool.createMatch(
+        "Heavy Favorite vs Underdog",
+        "Favorite",
+        "Underdog",
+        ethers.ZeroAddress,
+        lockTime
+      );
+
+      // Player A bets 9.9 ETH on Favorite (Option 0)
+      const betFavorite = ethers.parseEther("9.9");
+      await parimutuelPool.connect(playerA).placeBet(1, 0, betFavorite, { value: betFavorite });
+
+      // Player B bets 0.1 ETH on Underdog (Option 1)
+      const betUnderdog = ethers.parseEther("0.1");
+      await parimutuelPool.connect(playerB).placeBet(1, 1, betUnderdog, { value: betUnderdog });
+
+      // Favorite wins
+      await time.increaseTo(lockTime + 100);
+      await parimutuelPool.resolveMatch(1, 0);
+
+      // Total Pool = 10.0 ETH. Losing pool = 0.1 ETH.
+      // Fee is capped at losingPool (0.1 ETH), so favorite gets 9.9 ETH back (zero loss to winner!)
+      // House collects 0.1 ETH fee without paying 1 single wei out of pocket!
+      const playerABalanceBefore = await ethers.provider.getBalance(playerA.address);
+      const txClaim = await parimutuelPool.connect(playerA).claimWinnings(1);
+      const receipt = await txClaim.wait();
+      const gasUsed = receipt.gasUsed * receipt.gasPrice;
+
+      const playerABalanceAfter = await ethers.provider.getBalance(playerA.address);
+      expect(playerABalanceAfter).to.equal(playerABalanceBefore + betFavorite - gasUsed);
+
+      // Verify contract balance is 0 (all funds accounted for, house paid $0.00)
+      const poolContractBalance = await ethers.provider.getBalance(await parimutuelPool.getAddress());
+      expect(poolContractBalance).to.equal(0n);
+    });
   });
 });

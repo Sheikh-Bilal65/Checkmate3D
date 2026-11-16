@@ -190,7 +190,11 @@ contract ParimutuelPool is Ownable2Step, ReentrancyGuard {
 
         // If both sides have bets, collect platform fee and route to StealthTreasury
         if (matchData.totalPoolA > 0 && matchData.totalPoolB > 0) {
-            platformFee = (totalPool * platformFeeBps) / 10000;
+            uint256 losingPool = (winningOption == 0) ? matchData.totalPoolB : matchData.totalPoolA;
+            uint256 rawFee = (totalPool * platformFeeBps) / 10000;
+            // Cap fee at losingPool so winningPool is never cannibalized (winners always receive >= principal)
+            platformFee = rawFee > losingPool ? losingPool : rawFee;
+
             if (platformFee > 0 && stealthTreasury != address(0)) {
                 if (matchData.token == address(0)) {
                     IStealthTreasury(stealthTreasury).depositNativeFee{value: platformFee}();
@@ -238,7 +242,9 @@ contract ParimutuelPool is Ownable2Step, ReentrancyGuard {
             payout = userBet;
         } else {
             uint256 totalPool = winningPool + losingPool;
-            uint256 platformFee = (totalPool * platformFeeBps) / 10000;
+            uint256 rawFee = (totalPool * platformFeeBps) / 10000;
+            // Cap fee at losingPool so winningPool is never cannibalized
+            uint256 platformFee = rawFee > losingPool ? losingPool : rawFee;
             uint256 netPool = totalPool - platformFee;
             payout = (userBet * netPool) / winningPool;
         }

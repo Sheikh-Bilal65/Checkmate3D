@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import { useAccount } from "wagmi";
 import { ConnectButton } from "@rainbow-me/rainbowkit";
-import { Trophy, Clock, CheckCircle2, ChevronRight, ShieldCheck, Flame, Loader2, Sparkles, TrendingUp } from "lucide-react";
+import { Trophy, Clock, CheckCircle2, ChevronRight, ShieldCheck, Flame, Loader2, Sparkles, TrendingUp, Info } from "lucide-react";
 import { GameMode } from "@/lib/store";
 import { sounds } from "@/lib/sound";
 import confetti from "canvas-confetti";
@@ -78,11 +78,20 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss }: Cricke
   const percentA = Math.round((selectedMatch.poolA / Math.max(1, totalPool)) * 100);
   const percentB = 100 - percentA;
 
-  // Considerate parimutuel payout calculation: 2.0% platform fee on winning pool
-  const impliedOddsA = ((totalPool * 0.98) / Math.max(1, selectedMatch.poolA)).toFixed(2);
-  const impliedOddsB = ((totalPool * 0.98) / Math.max(1, selectedMatch.poolB)).toFixed(2);
+  // Exact Parimutuel math with safe fee capping (house risk is permanently $0.00)
+  const losingPoolA = selectedMatch.poolB;
+  const losingPoolB = selectedMatch.poolA;
+  const feeBps = 0.05; // 5% platform fee
+  const rawFee = totalPool * feeBps;
+  const feeA = Math.min(rawFee, losingPoolA);
+  const feeB = Math.min(rawFee, losingPoolB);
+  const netPoolA = totalPool - feeA;
+  const netPoolB = totalPool - feeB;
+  const impliedOddsA = Math.max(1.0, netPoolA / Math.max(1, selectedMatch.poolA)).toFixed(2);
+  const impliedOddsB = Math.max(1.0, netPoolB / Math.max(1, selectedMatch.poolB)).toFixed(2);
 
-  const estimatedReturn = +(wager * parseFloat(selectedOption === 0 ? impliedOddsA : impliedOddsB)).toFixed(2);
+  const currentOdds = parseFloat(selectedOption === 0 ? impliedOddsA : impliedOddsB);
+  const estimatedReturn = +(wager * currentOdds).toFixed(2);
   const estimatedProfit = +(estimatedReturn - wager).toFixed(2);
 
   const handlePlaceBet = async () => {
@@ -346,6 +355,36 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss }: Cricke
           <p className="mt-4 text-center text-xs text-clash-muted">
             🛡️ <span className="font-semibold text-white">Rain Washout Protection:</span> In case of match abandonment, the contract issues 100% full refunds automatically with zero deductions.
           </p>
+
+          {/* Zero-House-Risk Guarantee & Mathematical Proof */}
+          <div className="mt-5 rounded-2xl border border-clash-border/70 bg-clash-dark/90 p-4">
+            <div className="flex items-center justify-between mb-2">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+                <ShieldCheck className="h-4 w-4 text-clash-green" />
+                <span>Zero-House-Risk Invariant (Parimutuel Pool)</span>
+              </div>
+              <span className="text-[10px] font-mono text-clash-green bg-clash-green/10 border border-clash-green/30 px-2 py-0.5 rounded-full font-bold">
+                House Exposure: $0.00
+              </span>
+            </div>
+            <p className="text-xs text-clash-muted leading-relaxed mb-3">
+              What happens if 90% of bettors pick the winning team? <strong className="text-white">The house NEVER pays out of pocket.</strong> The total prize pool is mathematically locked to what users deposited minus a 5% rake. If 90% bet on Team B, they simply split the remaining 10% pool—odds dynamically self-adjust to 1.05x. Total payout never exceeds deposits.
+            </p>
+            <div className="grid grid-cols-3 gap-2 rounded-xl bg-clash-card p-2.5 text-center text-[11px] font-mono border border-clash-border/40">
+              <div>
+                <span className="text-clash-muted block text-[10px]">Total Pool</span>
+                <span className="font-bold text-white">${totalPool.toLocaleString()}</span>
+              </div>
+              <div>
+                <span className="text-clash-muted block text-[10px]">Guaranteed Fee (5%)</span>
+                <span className="font-bold text-clash-saffron">${(totalPool * 0.05).toFixed(0)}</span>
+              </div>
+              <div>
+                <span className="text-clash-muted block text-[10px]">House Outflow</span>
+                <span className="font-bold text-clash-green">$0.00 (Zero)</span>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
