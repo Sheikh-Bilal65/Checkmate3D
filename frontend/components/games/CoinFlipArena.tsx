@@ -38,7 +38,7 @@ interface CoinFlipProps {
   onDemoRefund?: (amount: number) => void;
 }
 
-type RoundStatus = "COUNTDOWN" | "OVERTIME" | "FLIPPING" | "SETTLED";
+type RoundStatus = "COUNTDOWN" | "BALANCING" | "FLIPPING" | "SETTLED";
 
 interface ActiveUserBet {
   choice: "Heads" | "Tails";
@@ -63,7 +63,7 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
   const [roundNumber, setRoundNumber] = useState<number>(204);
   const [status, setStatus] = useState<RoundStatus>("COUNTDOWN");
   const [timeLeft, setTimeLeft] = useState<number>(15);
-  const [overtimeLeft, setOvertimeLeft] = useState<number>(5);
+  const [balancingTimeLeft, setBalancingTimeLeft] = useState<number>(15);
 
   // Wager & Options
   const [selectedWager, setSelectedWager] = useState<number>(25);
@@ -117,6 +117,13 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
   const costHeads = Math.round(selectedWager * (1 - headsDiscountPct / 100));
   const costTails = Math.round(selectedWager * (1 - tailsDiscountPct / 100));
 
+  // Exact Deficit Matching calculations (User's Exact Requirement: e.g. 530 vs 503 -> 27 gap)
+  const deficit = Math.abs(weightHeads - weightTails);
+  const heavySide: "Heads" | "Tails" = weightHeads >= weightTails ? "Heads" : "Tails";
+  const lighterSide: "Heads" | "Tails" = weightHeads >= weightTails ? "Tails" : "Heads";
+  const lighterDiscountPct = lighterSide === "Heads" ? headsDiscountPct : tailsDiscountPct;
+  const lighterCostToFill = Math.round(deficit * (1 - lighterDiscountPct / 100));
+
   // Auto-Lock if ratio exceeds 58% and difference > 120 coins
   const isHeadsLocked = totalWeight > 0 && weightHeads / totalWeight >= 0.58 && weightHeads - weightTails >= 120;
   const isTailsLocked = totalWeight > 0 && weightTails / totalWeight >= 0.58 && weightTails - weightHeads >= 120;
@@ -145,18 +152,18 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
           }
 
           if (prev <= 1) {
-            // Check if equal
+            // Check if scale is already 1:1 balanced
             if (weightHeads === weightTails) {
               triggerBalancedFlip(weightHeads, weightTails);
             } else {
-              // Trigger 5-second rebalancing overtime
-              setStatus("OVERTIME");
+              // Open generous 15-second balancing window (no rushed trimming!)
+              setStatus("BALANCING");
               sounds.playLock();
-              setOvertimeLeft(5);
+              setBalancingTimeLeft(15);
               auditLogger.addLog(
-                "OVERTIME",
-                `CoinFlip Round #${roundNumber}: Weights unbalanced (H:${weightHeads} | T:${weightTails}). 5s Grace opened.`,
-                { roundNumber, weightHeads, weightTails },
+                "BALANCING",
+                `CoinFlip Round #${roundNumber}: Scale gap of ${deficit} detected (H:${weightHeads} | T:${weightTails}). 15s Balancing Window opened.`,
+                { roundNumber, weightHeads, weightTails, deficit, lighterSide },
                 "warn"
               );
             }
@@ -168,11 +175,40 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
           return prev - 1;
         });
       }, 1000);
-    } else if (status === "OVERTIME") {
+    } else if (status === "BALANCING") {
       timer = setInterval(() => {
-        setOvertimeLeft((prev) => {
+        // Active peer takers enter to capture discount and balance the scale
+        const curDeficit = Math.abs(weightHeads - weightTails);
+        if (curDeficit === 0) {
+          triggerBalancedFlip(weightHeads, weightTails);
+          return;
+        }
+
+        // Every 3 seconds, a peer taker matches a slice of the deficit
+        if (Math.random() < 0.45 && curDeficit > 0) {
+          const matchChunk = Math.min(curDeficit, [15, 25, curDeficit][Math.floor(Math.random() * 3)]);
+          if (weightHeads > weightTails) {
+            setWeightTails((w) => {
+              const updated = w + matchChunk;
+              if (updated === weightHeads) {
+                setTimeout(() => triggerBalancedFlip(weightHeads, weightHeads), 200);
+              }
+              return updated;
+            });
+          } else {
+            setWeightHeads((w) => {
+              const updated = w + matchChunk;
+              if (updated === weightTails) {
+                setTimeout(() => triggerBalancedFlip(weightTails, weightTails), 200);
+              }
+              return updated;
+            });
+          }
+        }
+
+        setBalancingTimeLeft((prev) => {
           if (prev <= 1) {
-            // Overtime ended: Trim excess to achieve exact 1:1 balance
+            // 15-second window completed: Soft-trim remaining excess to guarantee 1:1 scale, refund user & award VIP Pass
             handleScaleBalancingAndFlip();
             return 0;
           }
@@ -183,7 +219,7 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
     }
 
     return () => clearInterval(timer);
-  }, [status, weightHeads, weightTails, roundNumber, isHeadsLocked, isTailsLocked]);
+  }, [status, weightHeads, weightTails, roundNumber, isHeadsLocked, isTailsLocked, deficit, lighterSide]);
 
   // Trim excess weight, refund trimmed portion immediately, & grant VIP Pass
   const handleScaleBalancingAndFlip = () => {
@@ -329,7 +365,7 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
   // Switch active choice between Heads and Tails before lock
   const handleSwitchChoice = () => {
     if (!userBet) return;
-    if (status !== "COUNTDOWN" && status !== "OVERTIME") {
+    if (status !== "COUNTDOWN" && status !== "BALANCING") {
       alert("⚠️ Round has locked! Cannot switch options while coin is flipping.");
       return;
     }
@@ -406,7 +442,7 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
   // Cancel active bet with 100% full refund before lock
   const handleCancelBet = () => {
     if (!userBet) return;
-    if (status !== "COUNTDOWN" && status !== "OVERTIME") {
+    if (status !== "COUNTDOWN" && status !== "BALANCING") {
       alert("⚠️ Round has locked! Cannot cancel bets while coin is flipping.");
       return;
     }
@@ -435,9 +471,65 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
     setUserBet(null);
   };
 
+  // Exact Deficit Matcher: Wager the exact missing gap on the lighter side and instantly launch duel!
+  const handleFillExactDeficit = () => {
+    if (status === "FLIPPING" || status === "SETTLED") return;
+    if (deficit <= 0) return;
+
+    const cost = lighterCostToFill;
+    if (mode === "demo") {
+      if (demoBalance < cost) {
+        alert(`Insufficient coins! You need ${cost} coins to fill the exact deficit.`);
+        return;
+      }
+      onDemoLoss(cost);
+    }
+
+    const matchedTarget = lighterSide === "Heads" ? weightTails : weightHeads;
+    if (lighterSide === "Heads") {
+      setWeightHeads(matchedTarget);
+    } else {
+      setWeightTails(matchedTarget);
+    }
+
+    const targetOdds = lighterSide === "Heads" ? headsOdds : tailsOdds;
+    setUserBet((prev) => {
+      if (prev && prev.choice === lighterSide) {
+        return {
+          choice: lighterSide,
+          amount: prev.amount + deficit,
+          paidCost: prev.paidCost + cost,
+          odds: targetOdds,
+        };
+      }
+      return {
+        choice: lighterSide,
+        amount: deficit,
+        paidCost: cost,
+        odds: targetOdds,
+      };
+    });
+
+    setPeerOrders((prev) => [
+      { id: `user-exact-${Date.now()}`, name: "YOU (Balanced)", choice: lighterSide, amount: deficit, time: "just now", isUser: true },
+      ...prev.filter((p) => !p.isUser),
+    ]);
+
+    sounds.playWin();
+    auditLogger.addLog(
+      "SCALE_BALANCE",
+      `User filled exact deficit: +${deficit} on ${lighterSide} (Cost: ${cost}, Discount: ${lighterDiscountPct}%). Scale 1:1 balanced (${matchedTarget}:${matchedTarget}). Launching duel!`,
+      { deficit, lighterSide, cost, matched: matchedTarget },
+      "success"
+    );
+
+    // Immediately trigger 1:1 balanced flip
+    triggerBalancedFlip(matchedTarget, matchedTarget);
+  };
+
   // User places bet into round pool (accumulates multiple bets on the same side, or switches if clicked other option!)
   const handlePlaceBet = (choice: "Heads" | "Tails") => {
-    if (status !== "COUNTDOWN" && status !== "OVERTIME") return;
+    if (status !== "COUNTDOWN" && status !== "BALANCING") return;
 
     // If user clicks the opposite option, seamlessly switch their active position!
     if (userBet && userBet.choice !== choice) {
@@ -541,15 +633,15 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
                   </span>
                 </div>
               )}
-              {status === "OVERTIME" && (
+              {status === "BALANCING" && (
                 <div className="flex items-center gap-1.5 rounded-xl bg-amber-500/10 px-3 py-1.5 border border-amber-500/40 text-clash-gold text-xs font-bold animate-pulse-urgent">
-                  <AlertTriangle className="h-3.5 w-3.5" />
-                  <span>Rebalance: 00:0{overtimeLeft}</span>
+                  <Scale className="h-3.5 w-3.5 text-clash-gold animate-bounce" />
+                  <span>Balancing Scale: 00:{balancingTimeLeft < 10 ? `0${balancingTimeLeft}` : balancingTimeLeft}</span>
                 </div>
               )}
               {status === "FLIPPING" && (
                 <span className="text-xs font-mono text-clash-green font-bold bg-clash-green/10 px-2.5 py-1 rounded-lg border border-clash-green/30 animate-pulse">
-                  ⚖️ Matched • Flipping...
+                  ⚖️ 1:1 Matched • Flipping...
                 </span>
               )}
             </div>
@@ -590,6 +682,34 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
                 </span>
               </div>
             )}
+
+            {/* Exact Deficit Matcher Card (User's Exact Instruction) */}
+            {deficit > 0 && (
+              <div className="mt-3 rounded-2xl border border-clash-gold/40 bg-gradient-to-r from-amber-500/15 via-clash-dark to-amber-500/15 p-3.5 shadow-lg">
+                <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
+                  <div className="text-left">
+                    <div className="flex items-center gap-1.5 text-xs font-black text-clash-gold uppercase tracking-wider">
+                      <Scale className="h-4 w-4 animate-bounce" />
+                      <span>{status === "BALANCING" ? "⏳ Balancing Window Open (15s)" : "⚖️ Scale Gap Detected"}</span>
+                    </div>
+                    <p className="text-xs sm:text-sm font-extrabold text-white mt-0.5">
+                      Only <span className="text-clash-gold font-mono underline">{deficit} Coins</span> needed on <span className="text-clash-green font-mono">{lighterSide.toUpperCase()}</span> to launch!
+                    </p>
+                    <p className="text-[11px] text-clash-muted">
+                      Takes advantage of {lighterDiscountPct}% discount: Costs only <strong className="text-white font-mono">{lighterCostToFill} coins</strong> for {deficit} stake ({lighterSide === "Heads" ? headsOdds : tailsOdds}x return).
+                    </p>
+                  </div>
+                  <button
+                    onClick={handleFillExactDeficit}
+                    disabled={status === "FLIPPING" || status === "SETTLED"}
+                    className="w-full sm:w-auto shrink-0 flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-clash-gold to-yellow-400 px-4 py-2.5 text-xs font-black text-black shadow-lg shadow-clash-gold/25 hover:brightness-110 active:scale-95 transition-all"
+                  >
+                    <Zap className="h-4 w-4 fill-black" />
+                    <span>⚡ Balance & Launch ({lighterCostToFill} {mode === "demo" ? "Coins" : "$"})</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* User's Current Active Bet with Live Option Switching & Cancellation */}
@@ -613,7 +733,7 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
               </div>
 
               {/* Option Switching & Cancellation Controls Before Lock */}
-              {(status === "COUNTDOWN" || status === "OVERTIME") && (
+              {(status === "COUNTDOWN" || status === "BALANCING") && (
                 <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
                   <button
                     onClick={handleSwitchChoice}
@@ -827,7 +947,7 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
             </div>
 
             {/* Quick Chip Presets */}
-            <div className="flex items-center justify-between gap-1.5 pt-1">
+            <div className="flex items-center justify-between gap-1.5 pt-1 overflow-x-auto no-scrollbar">
               {[10, 25, 50, 100, 250].map((amt) => (
                 <button
                   key={amt}
@@ -841,6 +961,48 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
                   {amt}
                 </button>
               ))}
+              {deficit > 0 && (
+                <button
+                  onClick={() => {
+                    setSelectedWager(deficit);
+                    sounds.playTick();
+                  }}
+                  className={`rounded-xl px-2.5 py-1 text-xs font-mono font-extrabold border transition-all shrink-0 ${
+                    selectedWager === deficit
+                      ? "bg-amber-500/30 border-amber-400 text-amber-300 shadow-md animate-pulse"
+                      : "bg-amber-500/10 border-amber-500/40 text-clash-gold hover:text-white"
+                  }`}
+                  title={`Match exact gap of ${deficit} on ${lighterSide}`}
+                >
+                  🎯 {deficit} (Deficit)
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Zero House Risk Architecture Explainer */}
+          <div className="mt-4 rounded-2xl border border-clash-border/70 bg-clash-dark/60 p-4 text-xs">
+            <div className="flex items-center gap-2 font-bold text-white mb-2">
+              <ShieldCheck className="h-4 w-4 text-clash-green" />
+              <span>Zero House Risk Law (100% Peer-to-Peer Escrow)</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-clash-muted">
+              <div className="rounded-xl bg-black/40 p-3 border border-red-500/20">
+                <div className="font-bold text-red-400 flex items-center gap-1.5 mb-1">
+                  <span>❌ Traditional Casino Model</span>
+                </div>
+                <p className="text-[11px] leading-relaxed">
+                  Players bet directly against the house. If every player wins or cashes out early, the house must pay profits out of its own bankroll, risking huge loss.
+                </p>
+              </div>
+              <div className="rounded-xl bg-black/40 p-3 border border-clash-green/20">
+                <div className="font-bold text-clash-green flex items-center gap-1.5 mb-1">
+                  <span>✅ Clash99 1:1 Scale Protocol</span>
+                </div>
+                <p className="text-[11px] leading-relaxed">
+                  Both sides balance 1:1 before launch. All winner payouts are funded 100% by the opposing losing pool minus 5% platform rake. The house never takes any risk!
+                </p>
+              </div>
             </div>
           </div>
         </div>

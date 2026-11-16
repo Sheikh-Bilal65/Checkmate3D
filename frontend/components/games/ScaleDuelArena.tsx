@@ -34,7 +34,7 @@ interface ScaleDuelProps {
   onDemoRefund?: (amount: number) => void;
 }
 
-type RoundStatus = "COUNTDOWN" | "OVERTIME" | "RESOLVING" | "SETTLED";
+type RoundStatus = "COUNTDOWN" | "BALANCING" | "RESOLVING" | "SETTLED";
 
 interface ActiveUserBet {
   option: "BULL" | "BEAR";
@@ -59,7 +59,7 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
   const [roundNumber, setRoundNumber] = useState<number>(481);
   const [status, setStatus] = useState<RoundStatus>("COUNTDOWN");
   const [timeLeft, setTimeLeft] = useState<number>(18);
-  const [overtimeLeft, setOvertimeLeft] = useState<number>(5);
+  const [balancingTimeLeft, setBalancingTimeLeft] = useState<number>(15);
 
   // Wager & User Choices
   const [selectedWager, setSelectedWager] = useState<number>(50);
@@ -99,6 +99,13 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
   const costBull = Math.round(selectedWager * (1 - bullDiscountPct / 100));
   const costBear = Math.round(selectedWager * (1 - bearDiscountPct / 100));
 
+  // Exact Deficit Matching calculations (User's Exact Requirement: e.g. 530 vs 503 -> 27 gap)
+  const deficit = Math.abs(weightBull - weightBear);
+  const heavyOption: "BULL" | "BEAR" = weightBull >= weightBear ? "BULL" : "BEAR";
+  const lighterOption: "BULL" | "BEAR" = weightBull >= weightBear ? "BEAR" : "BULL";
+  const lighterDiscountPct = lighterOption === "BULL" ? bullDiscountPct : bearDiscountPct;
+  const lighterCostToFill = Math.round(deficit * (1 - lighterDiscountPct / 100));
+
   const bullRatio = totalWeight > 0 ? weightBull / totalWeight : 0.5;
   const bearRatio = totalWeight > 0 ? weightBear / totalWeight : 0.5;
 
@@ -131,18 +138,18 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
           }
 
           if (prev <= 1) {
-            // Check if balanced
+            // Check if scale is balanced 1:1
             if (weightBull === weightBear) {
               triggerResolution(weightBull, weightBear);
             } else {
-              // Trigger 5-second rebalancing overtime
-              setStatus("OVERTIME");
+              // Open generous 15-second balancing window (no rushed trimming!)
+              setStatus("BALANCING");
               sounds.playLock();
-              setOvertimeLeft(5);
+              setBalancingTimeLeft(15);
               auditLogger.addLog(
-                "OVERTIME",
-                `ScaleDuel Round #${roundNumber}: Weights unbalanced (BULL:${weightBull} | BEAR:${weightBear}). 5s Grace opened.`,
-                { roundNumber, weightBull, weightBear },
+                "BALANCING",
+                `ScaleDuel Round #${roundNumber}: Scale gap of ${deficit} detected (BULL:${weightBull} | BEAR:${weightBear}). 15s Balancing Window opened.`,
+                { roundNumber, weightBull, weightBear, deficit, lighterOption },
                 "warn"
               );
             }
@@ -154,11 +161,40 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
           return prev - 1;
         });
       }, 1000);
-    } else if (status === "OVERTIME") {
+    } else if (status === "BALANCING") {
       timer = setInterval(() => {
-        setOvertimeLeft((prev) => {
+        // Active peer takers enter to capture discount and balance the scale
+        const curDeficit = Math.abs(weightBull - weightBear);
+        if (curDeficit === 0) {
+          triggerResolution(weightBull, weightBear);
+          return;
+        }
+
+        // Every 3 seconds, a peer taker matches a slice of the deficit
+        if (Math.random() < 0.45 && curDeficit > 0) {
+          const matchChunk = Math.min(curDeficit, [25, 50, curDeficit][Math.floor(Math.random() * 3)]);
+          if (weightBull > weightBear) {
+            setWeightBear((w) => {
+              const updated = w + matchChunk;
+              if (updated === weightBull) {
+                setTimeout(() => triggerResolution(weightBull, weightBull), 200);
+              }
+              return updated;
+            });
+          } else {
+            setWeightBull((w) => {
+              const updated = w + matchChunk;
+              if (updated === weightBear) {
+                setTimeout(() => triggerResolution(weightBear, weightBear), 200);
+              }
+              return updated;
+            });
+          }
+        }
+
+        setBalancingTimeLeft((prev) => {
           if (prev <= 1) {
-            // Overtime ended: Trim excess weight to achieve exact 1:1 balance!
+            // 15-second window completed: Soft-trim excess weight to guarantee 1:1 balance, refund user & award VIP Pass
             handleScaleBalancingAndResolution();
             return 0;
           }
@@ -169,7 +205,7 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
     }
 
     return () => clearInterval(timer);
-  }, [status, weightBull, weightBear, roundNumber, isBullLocked, isBearLocked]);
+  }, [status, weightBull, weightBear, roundNumber, isBullLocked, isBearLocked, deficit, lighterOption]);
 
   // Trim excess weight, refund trimmed portion immediately, & grant VIP Pass!
   const handleScaleBalancingAndResolution = () => {
@@ -304,7 +340,7 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
   // Switch active choice between BULL and BEAR before lock
   const handleSwitchOption = () => {
     if (!userBet) return;
-    if (status !== "COUNTDOWN" && status !== "OVERTIME") {
+    if (status !== "COUNTDOWN" && status !== "BALANCING") {
       alert("⚠️ Round has locked! Cannot switch options while duel is resolving.");
       return;
     }
@@ -379,7 +415,7 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
   // Cancel active bet with 100% full refund before lock
   const handleCancelBet = () => {
     if (!userBet) return;
-    if (status !== "COUNTDOWN" && status !== "OVERTIME") {
+    if (status !== "COUNTDOWN" && status !== "BALANCING") {
       alert("⚠️ Round has locked! Cannot cancel bets while duel is resolving.");
       return;
     }
@@ -406,9 +442,65 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
     setUserBet(null);
   };
 
+  // Exact Deficit Matcher: Wager the exact missing gap on the lighter side and instantly launch duel!
+  const handleFillExactDeficit = () => {
+    if (status === "RESOLVING" || status === "SETTLED") return;
+    if (deficit <= 0) return;
+
+    const cost = lighterCostToFill;
+    if (mode === "demo") {
+      if (demoBalance < cost) {
+        alert(`Insufficient coins! You need ${cost} coins to fill the exact deficit.`);
+        return;
+      }
+      onDemoLoss(cost);
+    }
+
+    const matchedTarget = lighterOption === "BULL" ? weightBear : weightBull;
+    if (lighterOption === "BULL") {
+      setWeightBull(matchedTarget);
+    } else {
+      setWeightBear(matchedTarget);
+    }
+
+    const targetOdds = lighterOption === "BULL" ? bullOdds : bearOdds;
+    setUserBet((prev) => {
+      if (prev && prev.option === lighterOption) {
+        return {
+          option: lighterOption,
+          amount: prev.amount + deficit,
+          paidCost: prev.paidCost + cost,
+          odds: targetOdds,
+        };
+      }
+      return {
+        option: lighterOption,
+        amount: deficit,
+        paidCost: cost,
+        odds: targetOdds,
+      };
+    });
+
+    setBettors((prev) => [
+      { id: `user-exact-${Date.now()}`, name: "YOU (Balanced)", option: lighterOption, amount: deficit, isUser: true },
+      ...prev.filter((p) => !p.isUser),
+    ]);
+
+    sounds.playWin();
+    auditLogger.addLog(
+      "SCALE_BALANCE",
+      `User filled exact deficit: +${deficit} on ${lighterOption} (Cost: ${cost}, Discount: ${lighterDiscountPct}%). Scale 1:1 balanced (${matchedTarget}:${matchedTarget}). Launching duel!`,
+      { deficit, lighterOption, cost, matched: matchedTarget },
+      "success"
+    );
+
+    // Immediately trigger 1:1 balanced resolution
+    triggerResolution(matchedTarget, matchedTarget);
+  };
+
   // User places bet on BULL or BEAR (accumulates multiple bets on the same side with blended odds, or switches!)
   const handlePlaceBet = (option: "BULL" | "BEAR") => {
-    if (status !== "COUNTDOWN" && status !== "OVERTIME") return;
+    if (status !== "COUNTDOWN" && status !== "BALANCING") return;
 
     // If user clicks opposite option, seamlessly switch!
     if (userBet && userBet.option !== option) {
@@ -513,13 +605,13 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
             </div>
           )}
 
-          {status === "OVERTIME" && (
+          {status === "BALANCING" && (
             <div className="flex items-center gap-2 rounded-2xl bg-amber-500/10 px-4 py-2 border border-amber-500/40 animate-pulse-urgent shadow-[0_0_20px_rgba(245,158,11,0.25)]">
-              <AlertTriangle className="h-4 w-4 text-clash-gold" />
+              <Scale className="h-4 w-4 text-clash-gold animate-bounce" />
               <div className="text-right">
-                <span className="block text-[10px] uppercase font-bold text-clash-gold">Rebalance Grace</span>
+                <span className="block text-[10px] uppercase font-bold text-clash-gold">Balancing Scale</span>
                 <span className="font-mono text-base font-black text-white">
-                  00:0{overtimeLeft}
+                  00:{balancingTimeLeft < 10 ? `0${balancingTimeLeft}` : balancingTimeLeft}
                 </span>
               </div>
             </div>
@@ -566,7 +658,7 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
           </div>
 
           {/* Option Switching & Cancellation Controls Before Lock */}
-          {(status === "COUNTDOWN" || status === "OVERTIME") && (
+          {(status === "COUNTDOWN" || status === "BALANCING") && (
             <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
               <button
                 onClick={handleSwitchOption}
@@ -711,12 +803,40 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
         </div>
       </div>
 
+      {/* Exact Deficit Matcher Card (User's Exact Instruction) */}
+      {deficit > 0 && (
+        <div className="mb-5 rounded-2xl border border-clash-gold/40 bg-gradient-to-r from-amber-500/15 via-clash-dark to-amber-500/15 p-4 shadow-xl">
+          <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
+            <div className="text-left">
+              <div className="flex items-center gap-1.5 text-xs font-black text-clash-gold uppercase tracking-wider">
+                <Scale className="h-4 w-4 animate-bounce" />
+                <span>{status === "BALANCING" ? "⏳ Balancing Window Open (15s)" : "⚖️ Scale Gap Detected"}</span>
+              </div>
+              <p className="text-xs sm:text-sm font-extrabold text-white mt-0.5">
+                Only <span className="text-clash-gold font-mono underline">{deficit} Coins</span> needed on <span className="text-clash-green font-mono">{lighterOption}</span> to launch duel!
+              </p>
+              <p className="text-[11px] text-clash-muted">
+                Takes advantage of {lighterDiscountPct}% discount: Costs only <strong className="text-white font-mono">{lighterCostToFill} coins</strong> for {deficit} stake ({lighterOption === "BULL" ? bullOdds : bearOdds}x return).
+              </p>
+            </div>
+            <button
+              onClick={handleFillExactDeficit}
+              disabled={status === "RESOLVING" || status === "SETTLED"}
+              className="w-full sm:w-auto shrink-0 flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-clash-gold to-yellow-400 px-5 py-2.5 text-xs font-black text-black shadow-lg shadow-clash-gold/25 hover:brightness-110 active:scale-95 transition-all"
+            >
+              <Zap className="h-4 w-4 fill-black" />
+              <span>⚡ Balance & Launch ({lighterCostToFill} {mode === "demo" ? "Coins" : "$"})</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Action Betting Controls: BULL vs BEAR Buttons with Auto-Lock & Rebalance Incentives */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-5">
         {/* BULL BUTTON */}
         <button
           onClick={() => handlePlaceBet("BULL")}
-          disabled={(status !== "COUNTDOWN" && status !== "OVERTIME") || isBullLocked}
+          disabled={(status !== "COUNTDOWN" && status !== "BALANCING") || isBullLocked}
           className={`relative overflow-hidden rounded-2xl p-4 font-black transition-all border flex flex-col items-center justify-center gap-1 ${
             isBullLocked
               ? "bg-clash-dark/60 border-clash-border text-clash-muted opacity-60 cursor-not-allowed"
@@ -757,7 +877,7 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
         {/* BEAR BUTTON */}
         <button
           onClick={() => handlePlaceBet("BEAR")}
-          disabled={(status !== "COUNTDOWN" && status !== "OVERTIME") || isBearLocked}
+          disabled={(status !== "COUNTDOWN" && status !== "BALANCING") || isBearLocked}
           className={`relative overflow-hidden rounded-2xl p-4 font-black transition-all border flex flex-col items-center justify-center gap-1 ${
             isBearLocked
               ? "bg-clash-dark/60 border-clash-border text-clash-muted opacity-60 cursor-not-allowed"
@@ -847,7 +967,7 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
         </div>
 
         {/* Chip Presets */}
-        <div className="flex items-center justify-between gap-1.5 pt-1">
+        <div className="flex items-center justify-between gap-1.5 pt-1 overflow-x-auto no-scrollbar">
           {[25, 50, 100, 250, 500].map((amt) => (
             <button
               key={amt}
@@ -861,26 +981,56 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
               {amt}
             </button>
           ))}
+          {deficit > 0 && (
+            <button
+              onClick={() => {
+                setSelectedWager(deficit);
+                sounds.playTick();
+              }}
+              className={`rounded-xl px-3 py-1 text-xs font-mono font-extrabold border transition-all shrink-0 ${
+                selectedWager === deficit
+                  ? "bg-amber-500/30 border-amber-400 text-amber-300 shadow-md animate-pulse"
+                  : "bg-amber-500/10 border-amber-500/40 text-clash-gold hover:text-white"
+              }`}
+              title={`Match exact gap of ${deficit} on ${lighterOption}`}
+            >
+              🎯 {deficit} (Deficit)
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Transparent Zero-House-Risk & VIP Queue Assurance */}
-      <div className="rounded-2xl border border-clash-border/60 bg-clash-dark/80 p-4 text-xs text-clash-muted">
-        <div className="flex items-center justify-between mb-1.5">
+      {/* Transparent Zero-House-Risk Architecture Assurance */}
+      <div className="rounded-2xl border border-clash-border/70 bg-clash-dark/80 p-4 text-xs text-clash-muted">
+        <div className="flex items-center justify-between mb-2">
           <div className="flex items-center gap-1.5 text-white font-bold">
             <ShieldCheck className="h-4 w-4 text-clash-green" />
-            <span>Zero-House-Risk Scale Rule:</span>
+            <span>Zero House Risk Law (100% Peer-to-Peer Escrow)</span>
           </div>
           <span className="font-mono text-[10px] text-clash-green bg-clash-green/10 border border-clash-green/30 px-2 py-0.5 rounded font-bold">
-            House Loss: $0.00 Guaranteed
+            Platform Liability: $0.00 Guaranteed
           </span>
         </div>
-        <p className="leading-relaxed">
-          1. <strong>Multiple Bets Accumulate Accurately:</strong> Clicking multiple times stacks your stake on your chosen side (e.g. 50 coins x 4 = 200 stake).
-          <br />
-          2. <strong>Dynamic Rebalance Incentives:</strong> Betting on the lighter side grants you a cash discount (up to 15% OFF) plus boosted returns (up to 2.25x) to equalize the pool.
-          <br />
-          3. <strong>Immediate Trimming Refund:</strong> If excess wagers are trimmed to preserve 1:1 balance, the trimmed coins are <strong>immediately refunded to your balance</strong>, plus you receive a <strong>👑 VIP Priority Pass</strong> for the next round!
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-2">
+          <div className="rounded-xl bg-black/40 p-3 border border-red-500/20">
+            <div className="font-bold text-red-400 flex items-center gap-1 mb-1">
+              <span>❌ Traditional Casino Model</span>
+            </div>
+            <p className="text-[11px] leading-relaxed">
+              Players bet against the house. If every player wins, the house has to pay profits out of pocket. The house takes enormous insolvency risk.
+            </p>
+          </div>
+          <div className="rounded-xl bg-black/40 p-3 border border-clash-green/20">
+            <div className="font-bold text-clash-green flex items-center gap-1 mb-1">
+              <span>✅ Clash99 1:1 Scale Protocol</span>
+            </div>
+            <p className="text-[11px] leading-relaxed">
+              BULL and BEAR scale must balance 1:1. Winner payouts are funded 100% by the losing side minus 5% platform rake. The house never pays anything!
+            </p>
+          </div>
+        </div>
+        <p className="leading-relaxed border-t border-clash-border/40 pt-2 text-[11px]">
+          🎯 <strong>Exact Deficit Matcher:</strong> When one side is ahead, click the golden banner to wager the exact gap at a discount and launch the duel instantly!
         </p>
       </div>
     </div>

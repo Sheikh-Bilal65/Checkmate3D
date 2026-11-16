@@ -4,6 +4,7 @@ export type LogCategory =
   | "INVARIANT"
   | "MATCHING"
   | "SCALE_BALANCE"
+  | "BALANCING"
   | "OVERTIME"
   | "VIP_QUEUE"
   | "VIP_PROTECTION"

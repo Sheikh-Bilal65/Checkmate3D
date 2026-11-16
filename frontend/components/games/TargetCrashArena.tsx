@@ -40,7 +40,7 @@ interface TargetCrashProps {
   onDemoRefund?: (amount: number) => void;
 }
 
-type RoundStatus = "COUNTDOWN" | "OVERTIME" | "FLYING" | "FINISHED";
+type RoundStatus = "COUNTDOWN" | "BALANCING" | "FLYING" | "FINISHED";
 
 interface ActiveUserBet {
   choice: "OVER" | "UNDER";
@@ -57,7 +57,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
   const [roundNumber, setRoundNumber] = useState<number>(312);
   const [status, setStatus] = useState<RoundStatus>("COUNTDOWN");
   const [timeLeft, setTimeLeft] = useState<number>(20);
-  const [overtimeLeft, setOvertimeLeft] = useState<number>(5);
+  const [balancingTimeLeft, setBalancingTimeLeft] = useState<number>(15);
 
   // Targets & Choice
   const [selectedTarget, setSelectedTarget] = useState<number>(1.50);
@@ -86,6 +86,13 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
 
   const costOver = Math.round(selectedWager * (1 - overDiscountPct / 100));
   const costUnder = Math.round(selectedWager * (1 - underDiscountPct / 100));
+
+  // Exact Deficit Matching calculations (User's Exact Requirement: e.g. 530 vs 503 -> 27 gap)
+  const deficit = Math.abs(weightOver - weightUnder);
+  const heavyOption: "OVER" | "UNDER" = weightOver >= weightUnder ? "OVER" : "UNDER";
+  const lighterOption: "OVER" | "UNDER" = weightOver >= weightUnder ? "UNDER" : "OVER";
+  const lighterDiscountPct = lighterOption === "OVER" ? overDiscountPct : underDiscountPct;
+  const lighterCostToFill = Math.round(deficit * (1 - lighterDiscountPct / 100));
 
   // Rocket Canvas State
   const [multiplier, setMultiplier] = useState<number>(1.0);
@@ -124,18 +131,18 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
           }
 
           if (prev <= 1) {
-            // Check if equal
+            // Check if scale is balanced 1:1
             if (weightOver === weightUnder) {
               triggerRocketLaunch(weightOver, weightUnder);
             } else {
-              // Trigger 5-second rebalancing overtime
-              setStatus("OVERTIME");
+              // Open generous 15-second balancing window (no rushed trimming!)
+              setStatus("BALANCING");
               sounds.playLock();
-              setOvertimeLeft(5);
+              setBalancingTimeLeft(15);
               auditLogger.addLog(
-                "OVERTIME",
-                `TargetCrash Round #${roundNumber}: Weights unbalanced (OVER:${weightOver} | UNDER:${weightUnder}). 5s Grace opened.`,
-                { roundNumber, weightOver, weightUnder },
+                "BALANCING",
+                `TargetCrash Round #${roundNumber}: Scale gap of ${deficit} detected (OVER:${weightOver} | UNDER:${weightUnder}). 15s Balancing Window opened.`,
+                { roundNumber, weightOver, weightUnder, deficit, lighterOption },
                 "warn"
               );
             }
@@ -147,11 +154,40 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
           return prev - 1;
         });
       }, 1000);
-    } else if (status === "OVERTIME") {
+    } else if (status === "BALANCING") {
       timer = setInterval(() => {
-        setOvertimeLeft((prev) => {
+        // Active peer takers enter to capture discount and balance the scale
+        const curDeficit = Math.abs(weightOver - weightUnder);
+        if (curDeficit === 0) {
+          triggerRocketLaunch(weightOver, weightUnder);
+          return;
+        }
+
+        // Every 3 seconds, a peer taker matches a slice of the deficit
+        if (Math.random() < 0.45 && curDeficit > 0) {
+          const matchChunk = Math.min(curDeficit, [25, 50, curDeficit][Math.floor(Math.random() * 3)]);
+          if (weightOver > weightUnder) {
+            setWeightUnder((w) => {
+              const updated = w + matchChunk;
+              if (updated === weightOver) {
+                setTimeout(() => triggerRocketLaunch(weightOver, weightOver), 200);
+              }
+              return updated;
+            });
+          } else {
+            setWeightOver((w) => {
+              const updated = w + matchChunk;
+              if (updated === weightUnder) {
+                setTimeout(() => triggerRocketLaunch(weightUnder, weightUnder), 200);
+              }
+              return updated;
+            });
+          }
+        }
+
+        setBalancingTimeLeft((prev) => {
           if (prev <= 1) {
-            // Overtime ended: Trim excess to achieve exact 1:1 balance
+            // 15-second window completed: Soft-trim excess to guarantee 1:1 scale, refund user & award VIP Pass
             handleScaleBalancingAndLaunch();
             return 0;
           }
@@ -162,7 +198,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
     }
 
     return () => clearInterval(timer);
-  }, [status, weightOver, weightUnder, roundNumber, isOverLocked, isUnderLocked]);
+  }, [status, weightOver, weightUnder, roundNumber, isOverLocked, isUnderLocked, deficit, lighterOption]);
 
   // Trim excess weight, refund trimmed portion immediately, & grant VIP Pass
   const handleScaleBalancingAndLaunch = () => {
@@ -412,7 +448,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
   // Switch active choice between OVER and UNDER before launch
   const handleSwitchChoice = () => {
     if (!userBet) return;
-    if (status !== "COUNTDOWN" && status !== "OVERTIME") {
+    if (status !== "COUNTDOWN" && status !== "BALANCING") {
       alert("⚠️ Rocket has launched! Cannot switch options during flight.");
       return;
     }
@@ -483,7 +519,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
   // Cancel active bet with 100% full refund before launch
   const handleCancelBet = () => {
     if (!userBet) return;
-    if (status !== "COUNTDOWN" && status !== "OVERTIME") {
+    if (status !== "COUNTDOWN" && status !== "BALANCING") {
       alert("⚠️ Rocket has launched! Cannot cancel bets during flight.");
       return;
     }
@@ -509,8 +545,61 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
     setUserBet(null);
   };
 
+  // Exact Deficit Matcher: Wager the exact missing gap on the lighter side and instantly launch rocket!
+  const handleFillExactDeficit = () => {
+    if (status === "FLYING" || status === "FINISHED") return;
+    if (deficit <= 0) return;
+
+    const cost = lighterCostToFill;
+    if (mode === "demo") {
+      if (demoBalance < cost) {
+        alert(`Insufficient coins! You need ${cost} coins to fill the exact deficit.`);
+        return;
+      }
+      onDemoLoss(cost);
+    }
+
+    const matchedTarget = lighterOption === "OVER" ? weightUnder : weightOver;
+    if (lighterOption === "OVER") {
+      setWeightOver(matchedTarget);
+    } else {
+      setWeightUnder(matchedTarget);
+    }
+
+    const targetOdds = lighterOption === "OVER" ? overOdds : underOdds;
+    setUserBet((prev) => {
+      if (prev && prev.choice === lighterOption) {
+        return {
+          choice: lighterOption,
+          target: selectedTarget,
+          amount: prev.amount + deficit,
+          paidCost: prev.paidCost + cost,
+          odds: targetOdds,
+        };
+      }
+      return {
+        choice: lighterOption,
+        target: selectedTarget,
+        amount: deficit,
+        paidCost: cost,
+        odds: targetOdds,
+      };
+    });
+
+    sounds.playWin();
+    auditLogger.addLog(
+      "SCALE_BALANCE",
+      `User filled exact deficit: +${deficit} on ${lighterOption} (Cost: ${cost}, Discount: ${lighterDiscountPct}%). Scale 1:1 balanced (${matchedTarget}:${matchedTarget}). Launching rocket!`,
+      { deficit, lighterOption, cost, matched: matchedTarget },
+      "success"
+    );
+
+    // Immediately trigger 1:1 balanced flight
+    triggerRocketLaunch(matchedTarget, matchedTarget);
+  };
+
   const handlePlaceBet = (choice: "OVER" | "UNDER") => {
-    if (status !== "COUNTDOWN" && status !== "OVERTIME") return;
+    if (status !== "COUNTDOWN" && status !== "BALANCING") return;
 
     // If user clicks opposite option, seamlessly switch!
     if (userBet && userBet.choice !== choice) {
@@ -609,15 +698,15 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
                   </span>
                 </div>
               )}
-              {status === "OVERTIME" && (
+              {status === "BALANCING" && (
                 <div className="flex items-center gap-1.5 rounded-xl bg-amber-500/10 px-3 py-1.5 border border-amber-500/40 text-clash-gold text-xs font-bold animate-pulse-urgent">
-                  <AlertTriangle className="h-3.5 w-3.5" />
-                  <span>Rebalance: 00:0{overtimeLeft}</span>
+                  <Scale className="h-3.5 w-3.5 text-clash-gold animate-bounce" />
+                  <span>Balancing Scale: 00:{balancingTimeLeft < 10 ? `0${balancingTimeLeft}` : balancingTimeLeft}</span>
                 </div>
               )}
               {status === "FLYING" && (
                 <span className="text-xs font-mono text-clash-green font-bold bg-clash-green/10 px-2.5 py-1 rounded-lg border border-clash-green/30 animate-pulse">
-                  ⚖️ Matched • Rocket Flying...
+                  ⚖️ 1:1 Matched • Rocket Flying...
                 </span>
               )}
             </div>
@@ -658,6 +747,34 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
                 </span>
               </div>
             )}
+
+            {/* Exact Deficit Matcher Card (User's Exact Instruction) */}
+            {deficit > 0 && (
+              <div className="mt-3 rounded-2xl border border-clash-gold/40 bg-gradient-to-r from-amber-500/15 via-clash-dark to-amber-500/15 p-3.5 shadow-lg">
+                <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
+                  <div className="text-left">
+                    <div className="flex items-center gap-1.5 text-xs font-black text-clash-gold uppercase tracking-wider">
+                      <Scale className="h-4 w-4 animate-bounce" />
+                      <span>{status === "BALANCING" ? "⏳ Balancing Window Open (15s)" : "⚖️ Scale Gap Detected"}</span>
+                    </div>
+                    <p className="text-xs sm:text-sm font-extrabold text-white mt-0.5">
+                      Only <span className="text-clash-gold font-mono underline">{deficit} Coins</span> needed on <span className="text-clash-green font-mono">{lighterOption}</span> to launch!
+                    </p>
+                    <p className="text-[11px] text-clash-muted">
+                      Takes advantage of {lighterDiscountPct}% discount: Costs only <strong className="text-white font-mono">{lighterCostToFill} coins</strong> for {deficit} stake ({lighterOption === "OVER" ? overOdds : underOdds}x return).
+                    </p>
+                  </div>
+                  <button
+                    onClick={handleFillExactDeficit}
+                    disabled={status === "FLYING" || status === "FINISHED"}
+                    className="w-full sm:w-auto shrink-0 flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-clash-gold to-yellow-400 px-4 py-2.5 text-xs font-black text-black shadow-lg shadow-clash-gold/25 hover:brightness-110 active:scale-95 transition-all"
+                  >
+                    <Zap className="h-4 w-4 fill-black" />
+                    <span>⚡ Balance & Launch ({lighterCostToFill} {mode === "demo" ? "Coins" : "$"})</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* User's Current Active Bet with Live Option Switching & Cancellation */}
@@ -681,7 +798,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
               </div>
 
               {/* Option Switching & Cancellation Controls Before Launch */}
-              {(status === "COUNTDOWN" || status === "OVERTIME") && (
+              {(status === "COUNTDOWN" || status === "BALANCING") && (
                 <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
                   <button
                     onClick={handleSwitchChoice}
@@ -881,7 +998,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
             </div>
 
             {/* Chip Presets */}
-            <div className="flex items-center justify-between gap-1.5 pt-1">
+            <div className="flex items-center justify-between gap-1.5 pt-1 overflow-x-auto no-scrollbar">
               {[25, 50, 100, 250, 500].map((amt) => (
                 <button
                   key={amt}
@@ -895,7 +1012,52 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
                   {amt}
                 </button>
               ))}
+              {deficit > 0 && (
+                <button
+                  onClick={() => {
+                    setSelectedWager(deficit);
+                    sounds.playTick();
+                  }}
+                  className={`rounded-xl px-3 py-1 text-xs font-mono font-extrabold border transition-all shrink-0 ${
+                    selectedWager === deficit
+                      ? "bg-amber-500/30 border-amber-400 text-amber-300 shadow-md animate-pulse"
+                      : "bg-amber-500/10 border-amber-500/40 text-clash-gold hover:text-white"
+                  }`}
+                  title={`Match exact gap of ${deficit} on ${lighterOption}`}
+                >
+                  🎯 {deficit} (Deficit)
+                </button>
+              )}
             </div>
+          </div>
+
+          {/* Zero House Risk Architecture Explainer (Comparing Traditional Casino vs Clash99 P2P Scale) */}
+          <div className="mt-4 rounded-2xl border border-clash-border/70 bg-clash-dark/60 p-4 text-xs">
+            <div className="flex items-center gap-2 font-bold text-white mb-2">
+              <ShieldCheck className="h-4 w-4 text-clash-green" />
+              <span>Zero House Risk Law (100% Peer-to-Peer Escrow vs Traditional Casino Crash)</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-clash-muted mb-2">
+              <div className="rounded-xl bg-black/40 p-3 border border-red-500/20">
+                <div className="font-bold text-red-400 flex items-center gap-1 mb-1">
+                  <span>❌ Traditional Casino Crash (Insolvent Model)</span>
+                </div>
+                <p className="text-[11px] leading-relaxed">
+                  Players bet against the house. If all players cash out early at 1.50x or 2.00x, the house must pay profits (e.g. 24.75 coins profit on a 50 coin bet) directly out of its bankroll. If the rocket flies high, the house bleeds money and can go bankrupt!
+                </p>
+              </div>
+              <div className="rounded-xl bg-black/40 p-3 border border-clash-green/20">
+                <div className="font-bold text-clash-green flex items-center gap-1 mb-1">
+                  <span>✅ Clash99 P2P Target Scale ($0.00 Risk)</span>
+                </div>
+                <p className="text-[11px] leading-relaxed">
+                  100% Peer-to-Peer. OVER bettors are matched 1:1 against UNDER bettors. Winner payouts are funded 100% by the losing opposing pool minus guaranteed 5% platform fee. The house never takes any risk and never pays a single coin!
+                </p>
+              </div>
+            </div>
+            <p className="border-t border-clash-border/40 pt-2 text-[11px] text-clash-muted">
+              🎯 <strong>Exact Deficit Matcher:</strong> If OVER has 530 and UNDER has 503, the gap is 27 coins. A new player or taker gets a discount to bet 27 coins on UNDER, instantly balancing the scale and launching the rocket!
+            </p>
           </div>
         </div>
       </div>
