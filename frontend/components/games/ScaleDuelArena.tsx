@@ -105,13 +105,28 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
   // 3D Scale tilt angle: max 16 degrees tilt
   const tiltAngle = Math.max(-16, Math.min(16, ((weightBull - weightBear) / Math.max(1, totalWeight)) * 38));
 
-  // Audio timer ticking
+  // Audio timer ticking & dynamic peer order flow
   useEffect(() => {
     let timer: NodeJS.Timeout;
 
     if (status === "COUNTDOWN") {
       timer = setInterval(() => {
         setTimeLeft((prev) => {
+          // Dynamic peer order flow: every 2 seconds, network peers enter bets
+          if (prev > 2 && prev % 2 === 0) {
+            const isBullHeavier = weightBull > weightBear;
+            const peerChoice: "BULL" | "BEAR" = Math.random() < 0.75
+              ? (isBullHeavier ? "BEAR" : "BULL")
+              : (isBullHeavier ? "BULL" : "BEAR");
+            const peerStake = [25, 50, 100][Math.floor(Math.random() * 3)];
+
+            if (peerChoice === "BULL" && !isBullLocked) {
+              setWeightBull((w) => w + peerStake);
+            } else if (peerChoice === "BEAR" && !isBearLocked) {
+              setWeightBear((w) => w + peerStake);
+            }
+          }
+
           if (prev <= 1) {
             // Check if balanced
             if (weightBull === weightBear) {
@@ -151,7 +166,7 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
     }
 
     return () => clearInterval(timer);
-  }, [status, weightBull, weightBear, roundNumber]);
+  }, [status, weightBull, weightBear, roundNumber, isBullLocked, isBearLocked]);
 
   // Trim excess weight, refund trimmed portion immediately, & grant VIP Pass!
   const handleScaleBalancingAndResolution = () => {
@@ -160,27 +175,54 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
 
     setTrimmedAmount(excess);
 
-    // If user was on the heavy side, refund trimmed portion
+    // If user was on the heavy side, check VIP protection or apply fair proportional trim
     if (userBet) {
       const heavySide = weightBull > weightBear ? "BULL" : "BEAR";
       if (userBet.option === heavySide) {
-        const userTrimmed = Math.min(userBet.amount, excess);
-        if (userTrimmed > 0) {
-          if (mode === "demo" && onDemoRefund) {
-            onDemoRefund(userTrimmed);
-          }
-          setUserBet((prev) => (prev ? { ...prev, amount: prev.amount - userTrimmed } : null));
-          setHasVIPPriority(true);
-          sounds.playVIP();
+        if (hasVIPPriority) {
+          // VIP Pass shields user 100%!
           setVipNotification(
-            `👑 Scale Rebalance: ${userTrimmed} coins were trimmed to maintain 1:1 scale and refunded to your balance! Awarded VIP Priority Pass for Round #${roundNumber + 1}!`
+            `🛡️ VIP Priority Protection: Your ${userBet.amount} coins on ${heavySide} were 100% shielded from trimming! Other peers were rebalanced.`
           );
           auditLogger.addLog(
-            "VIP_QUEUE",
-            `User trimmed ${userTrimmed} coins on ${heavySide}. ${userTrimmed} refunded. Remaining active stake: ${userBet.amount - userTrimmed}. Awarded VIP Pass.`,
-            { roundNumber, userTrimmed },
+            "VIP_PROTECTION",
+            `User held VIP Priority Pass: Shielded from trimming on ${heavySide}. 0 coins trimmed.`,
+            { roundNumber, userStake: userBet.amount },
             "success"
           );
+          setHasVIPPriority(false); // Consumed for this round
+        } else {
+          // Fair proportional trimming across heavy pool
+          const totalHeavy = heavySide === "BULL" ? weightBull : weightBear;
+          const userProportion = totalHeavy > 0 ? userBet.amount / totalHeavy : 0.5;
+          const userTrimmed = Math.min(userBet.amount, Math.max(1, Math.round(excess * userProportion)));
+          const refundAmount = Math.round(userBet.paidCost * (userTrimmed / userBet.amount));
+
+          if (userTrimmed > 0) {
+            if (mode === "demo" && onDemoRefund) {
+              onDemoRefund(refundAmount);
+            }
+            const remainingStake = userBet.amount - userTrimmed;
+            const remainingPaid = userBet.paidCost - refundAmount;
+
+            if (remainingStake <= 0) {
+              setUserBet(null);
+            } else {
+              setUserBet((prev) => (prev ? { ...prev, amount: remainingStake, paidCost: remainingPaid } : null));
+            }
+
+            setHasVIPPriority(true);
+            sounds.playVIP();
+            setVipNotification(
+              `👑 Scale Rebalance: ${userTrimmed} coins were trimmed to maintain 1:1 scale and refunded to your balance! Awarded VIP Priority Pass for Round #${roundNumber + 1}!`
+            );
+            auditLogger.addLog(
+              "VIP_QUEUE",
+              `User trimmed ${userTrimmed} coins (${refundAmount} refunded). Remaining active stake: ${remainingStake}. Awarded VIP Pass.`,
+              { roundNumber, userTrimmed, refundAmount, remainingStake },
+              "success"
+            );
+          }
         }
       }
     }
@@ -208,7 +250,10 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
       setRoundWinner(outcome);
       setStatus("SETTLED");
 
-      if (userBet && userBet.option === outcome && !hasVIPPriority && userBet.amount > 0) {
+      // User wins if their option matches outcome and they have active stake (IMMUNE to VIP flag!)
+      const isWin = Boolean(userBet && userBet.option === outcome && userBet.amount > 0);
+
+      if (isWin && userBet) {
         const userOdds = userBet.odds || 1.90;
         const payout = +(userBet.amount * userOdds).toFixed(2);
         const profit = +(payout - userBet.paidCost).toFixed(2);
@@ -224,7 +269,7 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
           { outcome, payout, profit, stake: userBet.paidCost },
           "success"
         );
-      } else if (userBet && !hasVIPPriority) {
+      } else if (userBet && userBet.amount > 0) {
         // Stake was already deducted upon betting. No second deduction!
         auditLogger.addLog(
           "ESCROW",
@@ -253,7 +298,7 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
     }, 2800);
   };
 
-  // User places bet on BULL or BEAR (accumulates multiple bets on the same side!)
+  // User places bet on BULL or BEAR (accumulates multiple bets on the same side with blended odds!)
   const handlePlaceBet = (option: "BULL" | "BEAR") => {
     if (status !== "COUNTDOWN" && status !== "OVERTIME") return;
 
@@ -286,15 +331,24 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
 
     sounds.playFlip();
 
-    // Accumulate stake across multiple clicks!
+    // Accumulate stake across multiple clicks with blended odds calculation!
     setUserBet((prev) => {
-      const newAmount = prev ? prev.amount + selectedWager : selectedWager;
-      const newPaid = prev ? prev.paidCost + effectiveCost : effectiveCost;
+      if (!prev) {
+        return {
+          option,
+          amount: selectedWager,
+          paidCost: effectiveCost,
+          odds: targetOdds,
+        };
+      }
+      const newAmount = prev.amount + selectedWager;
+      const newPaid = prev.paidCost + effectiveCost;
+      const blendedOdds = +(((prev.amount * prev.odds) + (selectedWager * targetOdds)) / newAmount).toFixed(2);
       return {
         option,
         amount: newAmount,
         paidCost: newPaid,
-        odds: targetOdds,
+        odds: blendedOdds,
       };
     });
 
@@ -312,10 +366,6 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
       { option, addedStake: selectedWager, effectiveCost, totalStake: newTotal },
       "info"
     );
-
-    if (hasVIPPriority) {
-      setHasVIPPriority(false);
-    }
   };
 
   return (

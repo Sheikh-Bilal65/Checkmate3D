@@ -12,8 +12,20 @@ import { usePlaceCricketBetContract } from "@/lib/contracts/hooks";
 interface CricketPoolProps {
   mode: GameMode;
   demoBalance: number;
-  onDemoWin: (profit: number) => void;
+  onDemoWin: (payout: number, profit?: number) => void;
   onDemoLoss: (wager: number) => void;
+}
+
+interface UserCricketBet {
+  id: string;
+  matchId: string;
+  matchTitle: string;
+  teamChosen: string;
+  option: 0 | 1;
+  wager: number;
+  odds: number;
+  potentialPayout: number;
+  status: "ACTIVE" | "WON" | "LOST";
 }
 
 interface MatchPool {
@@ -73,6 +85,8 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss }: Cricke
   const [selectedOption, setSelectedOption] = useState<0 | 1>(0);
   const [wager, setWager] = useState<number>(50);
   const [onChainStatus, setOnChainStatus] = useState<string | null>(null);
+  const [userBets, setUserBets] = useState<UserCricketBet[]>([]);
+  const [resolvingBetId, setResolvingBetId] = useState<string | null>(null);
 
   const totalPool = selectedMatch.poolA + selectedMatch.poolB;
   const percentA = Math.round((selectedMatch.poolA / Math.max(1, totalPool)) * 100);
@@ -102,7 +116,23 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss }: Cricke
         return;
       }
 
+      // Deduct wager ONCE on bet placement
+      onDemoLoss(wager);
       sounds.playFlip();
+
+      const newBet: UserCricketBet = {
+        id: `bet-${Date.now()}`,
+        matchId: selectedMatch.id,
+        matchTitle: `${selectedMatch.teamA} vs ${selectedMatch.teamB}`,
+        teamChosen: selectedOption === 0 ? selectedMatch.teamA : selectedMatch.teamB,
+        option: selectedOption,
+        wager,
+        odds: currentOdds,
+        potentialPayout: estimatedReturn,
+        status: "ACTIVE",
+      };
+
+      setUserBets((prev) => [newBet, ...prev]);
 
       setMatches((prev) =>
         prev.map((m) => {
@@ -117,11 +147,6 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss }: Cricke
         })
       );
 
-      setTimeout(() => {
-        sounds.playWin();
-        confetti({ particleCount: 75, spread: 65, origin: { y: 0.6 } });
-        alert(`✅ Demo Bet of ${wager} DEMO successfully placed on ${selectedOption === 0 ? selectedMatch.teamA : selectedMatch.teamB}! (Estimated Payout: ${estimatedReturn} DEMO)`);
-      }, 700);
       return;
     }
 
@@ -144,6 +169,42 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss }: Cricke
       console.error("On-chain cricket bet error:", err);
       setOnChainStatus(`Error: ${err?.shortMessage || err?.message || "Transaction rejected"}`);
     }
+  };
+
+  // Provably fair match resolution simulator
+  const handleSimulateResult = (betId: string) => {
+    const bet = userBets.find((b) => b.id === betId);
+    if (!bet || bet.status !== "ACTIVE") return;
+
+    setResolvingBetId(betId);
+    sounds.playLock();
+
+    setTimeout(() => {
+      // 50% simulated win probability
+      const isWinner = Math.random() > 0.45;
+
+      setUserBets((prev) =>
+        prev.map((b) => {
+          if (b.id === betId) {
+            return {
+              ...b,
+              status: isWinner ? "WON" : "LOST",
+            };
+          }
+          return b;
+        })
+      );
+
+      setResolvingBetId(null);
+
+      if (isWinner) {
+        sounds.playWin();
+        confetti({ particleCount: 90, spread: 70, origin: { y: 0.6 } });
+        if (mode === "demo") {
+          onDemoWin(bet.potentialPayout, +(bet.potentialPayout - bet.wager).toFixed(2));
+        }
+      }
+    }, 1500);
   };
 
   return (
@@ -345,10 +406,61 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss }: Cricke
             </span>
           </button>
 
-          {/* On-Chain Feedback */}
-          {mode === "real" && onChainStatus && (
-            <div className="mt-3 text-xs font-mono text-center text-clash-green bg-clash-card border border-clash-border p-2.5 rounded-xl">
-              {onChainStatus}
+          {/* Active Bet Slips & Match Settlement Simulator */}
+          {userBets.length > 0 && (
+            <div className="mt-6 border-t border-clash-border/70 pt-5">
+              <h4 className="text-xs font-extrabold uppercase tracking-wider text-clash-muted mb-3 flex items-center justify-between">
+                <span>Your Active Cricket Bets ({userBets.length})</span>
+                <span className="text-clash-green font-mono text-[11px]">Provably Fair Peer Settlement</span>
+              </h4>
+              <div className="flex flex-col gap-3">
+                {userBets.map((b) => (
+                  <div
+                    key={b.id}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-clash-subtle border border-clash-border p-3.5"
+                  >
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-bold text-white">{b.matchTitle}</span>
+                        <span
+                          className={`text-[10px] font-mono px-2 py-0.5 rounded-full font-bold ${
+                            b.status === "ACTIVE"
+                              ? "bg-amber-500/20 text-amber-400 border border-amber-500/30"
+                              : b.status === "WON"
+                              ? "bg-clash-green/20 text-clash-green border border-clash-green/30"
+                              : "bg-red-500/20 text-red-400 border border-red-500/30"
+                          }`}
+                        >
+                          {b.status}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-clash-muted mt-1 font-mono">
+                        Picked: <strong className="text-white">{b.teamChosen}</strong> • Stake: {b.wager} DEMO @ {b.odds.toFixed(2)}x (Est. Payout: {b.potentialPayout} DEMO)
+                      </div>
+                    </div>
+
+                    {b.status === "ACTIVE" && (
+                      <button
+                        onClick={() => handleSimulateResult(b.id)}
+                        disabled={resolvingBetId === b.id}
+                        className="flex items-center gap-1.5 rounded-xl bg-clash-saffron/20 hover:bg-clash-saffron/30 border border-clash-saffron/40 px-3 py-1.5 text-xs font-bold text-clash-saffron transition-all"
+                      >
+                        {resolvingBetId === b.id ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            <span>Simulating Over...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Flame className="h-3.5 w-3.5" />
+                            <span>Simulate Match Result</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 

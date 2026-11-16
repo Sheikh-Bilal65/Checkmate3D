@@ -98,13 +98,28 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
   const isOverLocked = totalWeight > 0 && weightOver / totalWeight >= 0.58 && weightOver - weightUnder >= 120;
   const isUnderLocked = totalWeight > 0 && weightUnder / totalWeight >= 0.58 && weightUnder - weightOver >= 120;
 
-  // Countdown timer loop
+  // Countdown timer loop with dynamic peer order flow
   useEffect(() => {
     let timer: NodeJS.Timeout;
 
     if (status === "COUNTDOWN") {
       timer = setInterval(() => {
         setTimeLeft((prev) => {
+          // Dynamic peer order flow: every 2 seconds, network peers enter bets
+          if (prev > 2 && prev % 2 === 0) {
+            const isOverHeavier = weightOver > weightUnder;
+            const peerChoice: "OVER" | "UNDER" = Math.random() < 0.75
+              ? (isOverHeavier ? "UNDER" : "OVER")
+              : (isOverHeavier ? "OVER" : "UNDER");
+            const peerStake = [25, 50, 100][Math.floor(Math.random() * 3)];
+
+            if (peerChoice === "OVER" && !isOverLocked) {
+              setWeightOver((w) => w + peerStake);
+            } else if (peerChoice === "UNDER" && !isUnderLocked) {
+              setWeightUnder((w) => w + peerStake);
+            }
+          }
+
           if (prev <= 1) {
             // Check if equal
             if (weightOver === weightUnder) {
@@ -144,7 +159,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
     }
 
     return () => clearInterval(timer);
-  }, [status, weightOver, weightUnder, roundNumber]);
+  }, [status, weightOver, weightUnder, roundNumber, isOverLocked, isUnderLocked]);
 
   // Trim excess weight, refund trimmed portion immediately, & grant VIP Pass
   const handleScaleBalancingAndLaunch = () => {
@@ -154,23 +169,50 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
     if (userBet) {
       const heavySide = weightOver > weightUnder ? "OVER" : "UNDER";
       if (userBet.choice === heavySide) {
-        const userTrimmed = Math.min(userBet.amount, excess);
-        if (userTrimmed > 0) {
-          if (mode === "demo" && onDemoRefund) {
-            onDemoRefund(userTrimmed);
-          }
-          setUserBet((prev) => (prev ? { ...prev, amount: prev.amount - userTrimmed } : null));
-          setHasVIPPriority(true);
-          sounds.playVIP();
+        if (hasVIPPriority) {
+          // VIP Pass shields user 100%!
           setVipNotification(
-            `👑 TargetCrash Rebalance: ${userTrimmed} coins were trimmed to maintain 1:1 scale and refunded to your balance! Awarded VIP Priority Pass for Round #${roundNumber + 1}!`
+            `🛡️ VIP Priority Protection: Your ${userBet.amount} coins on ${heavySide} were 100% shielded from trimming! Other peers were rebalanced.`
           );
           auditLogger.addLog(
-            "VIP_QUEUE",
-            `User trimmed ${userTrimmed} coins on ${heavySide}. ${userTrimmed} refunded. Remaining active stake: ${userBet.amount - userTrimmed}. Awarded VIP Pass.`,
-            { roundNumber, userTrimmed },
+            "VIP_PROTECTION",
+            `User held VIP Priority Pass: Shielded from trimming on ${heavySide}. 0 coins trimmed.`,
+            { roundNumber, userStake: userBet.amount },
             "success"
           );
+          setHasVIPPriority(false); // Consumed for this round
+        } else {
+          // Fair proportional trimming across heavy pool
+          const totalHeavy = heavySide === "OVER" ? weightOver : weightUnder;
+          const userProportion = totalHeavy > 0 ? userBet.amount / totalHeavy : 0.5;
+          const userTrimmed = Math.min(userBet.amount, Math.max(1, Math.round(excess * userProportion)));
+          const refundAmount = Math.round(userBet.paidCost * (userTrimmed / userBet.amount));
+
+          if (userTrimmed > 0) {
+            if (mode === "demo" && onDemoRefund) {
+              onDemoRefund(refundAmount);
+            }
+            const remainingStake = userBet.amount - userTrimmed;
+            const remainingPaid = userBet.paidCost - refundAmount;
+
+            if (remainingStake <= 0) {
+              setUserBet(null);
+            } else {
+              setUserBet((prev) => (prev ? { ...prev, amount: remainingStake, paidCost: remainingPaid } : null));
+            }
+
+            setHasVIPPriority(true);
+            sounds.playVIP();
+            setVipNotification(
+              `👑 TargetCrash Rebalance: ${userTrimmed} coins were trimmed to maintain 1:1 scale and refunded to your balance! Awarded VIP Priority Pass for Round #${roundNumber + 1}!`
+            );
+            auditLogger.addLog(
+              "VIP_QUEUE",
+              `User trimmed ${userTrimmed} coins (${refundAmount} refunded). Remaining active stake: ${remainingStake}. Awarded VIP Pass.`,
+              { roundNumber, userTrimmed, refundAmount, remainingStake },
+              "success"
+            );
+          }
         }
       }
     }
@@ -242,7 +284,8 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
     setStatus("FINISHED");
 
     const overWon = finalCrash >= selectedTarget;
-    const isUserWinner = userBet ? (userBet.choice === "OVER" ? overWon : !overWon) && !hasVIPPriority && userBet.amount > 0 : false;
+    // User wins if their prediction matched and they have active stake in the duel (IMMUNE to VIP flag!)
+    const isUserWinner = Boolean(userBet && (userBet.choice === "OVER" ? overWon : !overWon) && userBet.amount > 0);
     const userOdds = userBet?.odds || 1.90;
     const payout = userBet ? +(userBet.amount * userOdds).toFixed(2) : 0;
     const profit = userBet ? +(payout - userBet.paidCost).toFixed(2) : 0;
@@ -250,7 +293,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
     setLastWon(isUserWinner);
     setLastPayout(payout);
 
-    if (isUserWinner) {
+    if (isUserWinner && userBet) {
       sounds.playWin();
       confetti({ particleCount: 85, spread: 75, origin: { y: 0.6 } });
       if (mode === "demo") {
@@ -259,11 +302,11 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
       }
       auditLogger.addLog(
         "ESCROW",
-        `TargetCrash Round #${roundNumber} Settled at ${finalCrash.toFixed(2)}x. User Won: +${profit} (Gross Payout ${payout} on ${userBet?.paidCost} stake).`,
-        { finalCrash, payout, profit, stake: userBet?.paidCost },
+        `TargetCrash Round #${roundNumber} Settled at ${finalCrash.toFixed(2)}x. User Won: +${profit} (Gross Payout ${payout} on ${userBet.paidCost} stake).`,
+        { finalCrash, payout, profit, stake: userBet.paidCost },
         "success"
       );
-    } else if (userBet && !hasVIPPriority) {
+    } else if (userBet && userBet.amount > 0) {
       // Stake was already deducted upon betting. No second deduction!
       auditLogger.addLog(
         "ESCROW",
@@ -395,16 +438,26 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
 
     sounds.playFlip();
 
-    // Accumulate stake across multiple clicks!
+    // Accumulate stake across multiple clicks with blended odds calculation!
     setUserBet((prev) => {
-      const newAmount = prev ? prev.amount + selectedWager : selectedWager;
-      const newPaid = prev ? prev.paidCost + effectiveCost : effectiveCost;
+      if (!prev) {
+        return {
+          choice,
+          target: selectedTarget,
+          amount: selectedWager,
+          paidCost: effectiveCost,
+          odds: targetOdds,
+        };
+      }
+      const newAmount = prev.amount + selectedWager;
+      const newPaid = prev.paidCost + effectiveCost;
+      const blendedOdds = +(((prev.amount * prev.odds) + (selectedWager * targetOdds)) / newAmount).toFixed(2);
       return {
         choice,
         target: selectedTarget,
         amount: newAmount,
         paidCost: newPaid,
-        odds: targetOdds,
+        odds: blendedOdds,
       };
     });
 
@@ -421,10 +474,6 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
       { choice, target: selectedTarget, addedStake: selectedWager, effectiveCost, totalStake: newTotal },
       "info"
     );
-
-    if (hasVIPPriority) {
-      setHasVIPPriority(false);
-    }
   };
 
   return (

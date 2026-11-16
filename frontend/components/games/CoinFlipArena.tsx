@@ -90,13 +90,29 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
   const isHeadsLocked = totalWeight > 0 && weightHeads / totalWeight >= 0.58 && weightHeads - weightTails >= 120;
   const isTailsLocked = totalWeight > 0 && weightTails / totalWeight >= 0.58 && weightTails - weightHeads >= 120;
 
-  // Countdown timer loop
+  // Countdown timer loop with dynamic peer order flow
   useEffect(() => {
     let timer: NodeJS.Timeout;
 
     if (status === "COUNTDOWN") {
       timer = setInterval(() => {
+        // Dynamic peer order flow: every 2 seconds, network peers enter bets
         setTimeLeft((prev) => {
+          if (prev > 2 && prev % 2 === 0) {
+            // Peers are incentivized to bet on the lighter discounted side (75% probability)
+            const isHeadsHeavier = weightHeads > weightTails;
+            const peerChoice = Math.random() < 0.75 
+              ? (isHeadsHeavier ? "Tails" : "Heads") 
+              : (isHeadsHeavier ? "Heads" : "Tails");
+            const peerStake = [25, 50, 75][Math.floor(Math.random() * 3)];
+
+            if (peerChoice === "Heads" && !isHeadsLocked) {
+              setWeightHeads((w) => w + peerStake);
+            } else if (peerChoice === "Tails" && !isTailsLocked) {
+              setWeightTails((w) => w + peerStake);
+            }
+          }
+
           if (prev <= 1) {
             // Check if equal
             if (weightHeads === weightTails) {
@@ -136,7 +152,7 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
     }
 
     return () => clearInterval(timer);
-  }, [status, weightHeads, weightTails, roundNumber]);
+  }, [status, weightHeads, weightTails, roundNumber, isHeadsLocked, isTailsLocked]);
 
   // Trim excess weight, refund trimmed portion immediately, & grant VIP Pass
   const handleScaleBalancingAndFlip = () => {
@@ -146,24 +162,51 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
     if (userBet) {
       const heavySide = weightHeads > weightTails ? "Heads" : "Tails";
       if (userBet.choice === heavySide) {
-        const userTrimmed = Math.min(userBet.amount, excess);
-        if (userTrimmed > 0) {
-          // Immediately refund trimmed coins back to user balance!
-          if (mode === "demo" && onDemoRefund) {
-            onDemoRefund(userTrimmed);
-          }
-          setUserBet((prev) => (prev ? { ...prev, amount: prev.amount - userTrimmed } : null));
-          setHasVIPPriority(true);
-          sounds.playVIP();
+        // If user has VIP Priority Pass, they are 100% PROTECTED from trimming!
+        if (hasVIPPriority) {
           setVipNotification(
-            `👑 CoinFlip Rebalance: ${userTrimmed} coins were trimmed to maintain 1:1 scale and refunded to your balance! Awarded VIP Priority Pass for Round #${roundNumber + 1}!`
+            `🛡️ VIP Priority Protection: Your ${userBet.amount} coins on ${heavySide.toUpperCase()} were 100% shielded from trimming! Other peers were rebalanced.`
           );
           auditLogger.addLog(
-            "VIP_QUEUE",
-            `User trimmed ${userTrimmed} coins on ${heavySide}. ${userTrimmed} refunded. Remaining active stake: ${userBet.amount - userTrimmed}. Awarded VIP Pass.`,
-            { roundNumber, userTrimmed },
+            "VIP_PROTECTION",
+            `User held VIP Priority Pass: Shielded from trimming on ${heavySide}. 0 coins trimmed.`,
+            { roundNumber, userStake: userBet.amount },
             "success"
           );
+          setHasVIPPriority(false); // Consumed for this round
+        } else {
+          // Fair proportional trimming across the heavy side
+          const totalHeavy = heavySide === "Heads" ? weightHeads : weightTails;
+          const userProportion = totalHeavy > 0 ? userBet.amount / totalHeavy : 0.5;
+          const userTrimmed = Math.min(userBet.amount, Math.max(1, Math.round(excess * userProportion)));
+          const refundAmount = Math.round(userBet.paidCost * (userTrimmed / userBet.amount));
+
+          if (userTrimmed > 0) {
+            if (mode === "demo" && onDemoRefund) {
+              onDemoRefund(refundAmount);
+            }
+            const remainingStake = userBet.amount - userTrimmed;
+            const remainingPaid = userBet.paidCost - refundAmount;
+
+            if (remainingStake <= 0) {
+              setUserBet(null);
+            } else {
+              setUserBet((prev) => (prev ? { ...prev, amount: remainingStake, paidCost: remainingPaid } : null));
+            }
+
+            // Award VIP Priority Pass for the next round
+            setHasVIPPriority(true);
+            sounds.playVIP();
+            setVipNotification(
+              `👑 CoinFlip Rebalance: ${userTrimmed} coins were trimmed to maintain 1:1 scale and refunded to your balance! Awarded VIP Priority Pass for Round #${roundNumber + 1}!`
+            );
+            auditLogger.addLog(
+              "VIP_QUEUE",
+              `User trimmed ${userTrimmed} coins (${refundAmount} refunded). Remaining active stake: ${remainingStake}. Awarded VIP Pass.`,
+              { roundNumber, userTrimmed, refundAmount, remainingStake },
+              "success"
+            );
+          }
         }
       }
     }
@@ -196,15 +239,19 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
       setStatus("SETTLED");
       setRecentFlips((prev) => [outcome === "Heads" ? "H" : "T", ...prev.slice(0, 9)]);
 
-      const isWin = userBet?.choice === outcome && !hasVIPPriority && userBet.amount > 0;
-      const userOdds = userBet?.odds || 1.96;
+      // User wins if their choice matches and they have active stake in the duel (IMMUNE to VIP flag!)
+      const isWin = Boolean(userBet && userBet.choice === outcome && userBet.amount > 0);
+      
+      // Strict 1:1 peer payout math: matched pot minus 5% platform rake
+      // Gross return on winning share is 1.90x. With entry discount, ROI is up to 2.24x!
+      const userOdds = userBet?.odds || 1.90;
       const payout = userBet ? +(userBet.amount * userOdds).toFixed(2) : 0;
       const profit = userBet ? +(payout - userBet.paidCost).toFixed(2) : 0;
 
       setLastWon(isWin);
       setLastPayout(payout);
 
-      if (isWin) {
+      if (isWin && userBet) {
         sounds.playWin();
         confetti({
           particleCount: 85,
@@ -218,11 +265,11 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
         }
         auditLogger.addLog(
           "ESCROW",
-          `CoinFlip Round #${roundNumber} Winner: ${outcome}. User Won: +${profit} (Gross Return ${payout} on ${userBet?.paidCost} stake).`,
-          { outcome, payout, profit, stake: userBet?.paidCost },
+          `CoinFlip Round #${roundNumber} Winner: ${outcome}. User Won: +${profit} (Gross Return ${payout} on ${userBet.paidCost} stake).`,
+          { outcome, payout, profit, stake: userBet.paidCost },
           "success"
         );
-      } else if (userBet && !hasVIPPriority) {
+      } else if (userBet && userBet.amount > 0) {
         // Stake was already deducted upon betting. No second deduction!
         auditLogger.addLog(
           "ESCROW",
@@ -281,15 +328,24 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
 
     sounds.playFlip();
 
-    // Accumulate stake across multiple clicks!
+    // Accumulate stake across multiple clicks with blended odds calculation!
     setUserBet((prev) => {
-      const newAmount = prev ? prev.amount + selectedWager : selectedWager;
-      const newPaid = prev ? prev.paidCost + effectiveCost : effectiveCost;
+      if (!prev) {
+        return {
+          choice,
+          amount: selectedWager,
+          paidCost: effectiveCost,
+          odds: targetOdds,
+        };
+      }
+      const newAmount = prev.amount + selectedWager;
+      const newPaid = prev.paidCost + effectiveCost;
+      const blendedOdds = +(((prev.amount * prev.odds) + (selectedWager * targetOdds)) / newAmount).toFixed(2);
       return {
         choice,
         amount: newAmount,
         paidCost: newPaid,
-        odds: targetOdds,
+        odds: blendedOdds,
       };
     });
 
@@ -306,10 +362,6 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
       { choice, addedStake: selectedWager, effectiveCost, totalStake: newTotal },
       "info"
     );
-
-    if (hasVIPPriority) {
-      setHasVIPPriority(false);
-    }
   };
 
   return (

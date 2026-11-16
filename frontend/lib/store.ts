@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 
 export type GameMode = "real" | "demo";
 
@@ -19,7 +19,7 @@ export function useClashStore() {
   const [showConversionModal, setShowConversionModal] = useState<boolean>(false);
   const [lastWonDemoAmount, setLastWonDemoAmount] = useState<number>(0);
 
-  // Load from local storage
+  // Load from local storage safely on client mount
   useEffect(() => {
     if (typeof window !== "undefined") {
       const savedMode = localStorage.getItem("clash99_mode") as GameMode;
@@ -27,57 +27,85 @@ export function useClashStore() {
       const savedStreak = localStorage.getItem("clash99_streak");
 
       if (savedMode) setMode(savedMode);
-      if (savedBal) setDemoBalance(parseFloat(savedBal));
-      if (savedStreak) setWinStreak(parseInt(savedStreak));
+      if (savedBal) {
+        const parsed = parseFloat(savedBal);
+        if (!isNaN(parsed)) setDemoBalance(parsed);
+      }
+      if (savedStreak) {
+        const parsedStreak = parseInt(savedStreak, 10);
+        if (!isNaN(parsedStreak)) setWinStreak(parsedStreak);
+      }
     }
   }, []);
 
-  const saveBalance = (newBal: number) => {
-    setDemoBalance(newBal);
-    if (typeof window !== "undefined") {
-      localStorage.setItem("clash99_demo_bal", newBal.toString());
-    }
-  };
-
-  const setGameMode = (newMode: GameMode) => {
+  const setGameMode = useCallback((newMode: GameMode) => {
     setMode(newMode);
     if (typeof window !== "undefined") {
       localStorage.setItem("clash99_mode", newMode);
     }
-  };
+  }, []);
 
-  const refillDemo = () => {
-    saveBalance(1000);
-  };
+  const refillDemo = useCallback(() => {
+    setDemoBalance(1000);
+    if (typeof window !== "undefined") {
+      localStorage.setItem("clash99_demo_bal", "1000");
+    }
+  }, []);
 
-  const refundDemo = (amount: number) => {
-    saveBalance(demoBalance + amount);
-  };
+  // Atomic functional refund: immune to stale closure bugs
+  const refundDemo = useCallback((amount: number) => {
+    if (amount <= 0) return;
+    setDemoBalance((prev) => {
+      const updated = Math.round((prev + amount) * 100) / 100;
+      if (typeof window !== "undefined") {
+        localStorage.setItem("clash99_demo_bal", updated.toString());
+      }
+      return updated;
+    });
+  }, []);
 
-  const recordDemoWin = (grossPayout: number, profitToShow?: number) => {
-    const nextStreak = winStreak + 1;
-    setWinStreak(nextStreak);
+  // Atomic functional win credit: credits gross payout (principal + profit)
+  const recordDemoWin = useCallback((grossPayout: number, profitToShow?: number) => {
+    if (grossPayout <= 0) return;
+    setWinStreak((prevStreak) => {
+      const nextStreak = prevStreak + 1;
+      if (typeof window !== "undefined") {
+        localStorage.setItem("clash99_streak", nextStreak.toString());
+      }
+      if (nextStreak >= 3) {
+        setShowConversionModal(true);
+      }
+      return nextStreak;
+    });
+
     const profit = profitToShow !== undefined ? profitToShow : grossPayout;
     setLastWonDemoAmount(profit);
-    saveBalance(demoBalance + grossPayout);
 
-    if (typeof window !== "undefined") {
-      localStorage.setItem("clash99_streak", nextStreak.toString());
-    }
+    setDemoBalance((prev) => {
+      const updated = Math.round((prev + grossPayout) * 100) / 100;
+      if (typeof window !== "undefined") {
+        localStorage.setItem("clash99_demo_bal", updated.toString());
+      }
+      return updated;
+    });
+  }, []);
 
-    // Trigger psychological conversion modal on 3rd consecutive win
-    if (nextStreak >= 3) {
-      setShowConversionModal(true);
-    }
-  };
-
-  const recordDemoLoss = (wager: number) => {
+  // Atomic functional loss deduction: deductions happen once on bet placement
+  const recordDemoLoss = useCallback((wager: number) => {
+    if (wager <= 0) return;
     setWinStreak(0);
-    saveBalance(Math.max(0, demoBalance - wager));
     if (typeof window !== "undefined") {
       localStorage.setItem("clash99_streak", "0");
     }
-  };
+
+    setDemoBalance((prev) => {
+      const updated = Math.max(0, Math.round((prev - wager) * 100) / 100);
+      if (typeof window !== "undefined") {
+        localStorage.setItem("clash99_demo_bal", updated.toString());
+      }
+      return updated;
+    });
+  }, []);
 
   return {
     mode,

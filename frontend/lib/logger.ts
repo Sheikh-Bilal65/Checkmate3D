@@ -6,6 +6,7 @@ export type LogCategory =
   | "SCALE_BALANCE"
   | "OVERTIME"
   | "VIP_QUEUE"
+  | "VIP_PROTECTION"
   | "ESCROW"
   | "TREASURY"
   | "SECURITY";
