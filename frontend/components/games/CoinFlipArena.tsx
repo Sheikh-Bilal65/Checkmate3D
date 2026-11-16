@@ -539,12 +539,12 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
                 </div>
 
                 <div className="coin-face coin-back">
-                  <div className="coin-edge" />
-                  <div className="text-3xl font-extrabold text-amber-950">⭐</div>
-                  <div className="text-xs font-extrabold uppercase tracking-widest text-amber-950 mt-1 font-mono">
+                  <div className="coin-edge border-blue-400/60" />
+                  <div className="text-3xl font-extrabold text-white drop-shadow">⭐</div>
+                  <div className="text-xs font-extrabold uppercase tracking-widest text-white mt-1 font-mono">
                     TAILS
                   </div>
-                  <div className="text-[9px] font-bold text-amber-900/70">CLASH99</div>
+                  <div className="text-[9px] font-bold text-blue-200/80">CLASH99</div>
                 </div>
               </div>
             </div>

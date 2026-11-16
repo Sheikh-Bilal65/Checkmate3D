@@ -12,6 +12,9 @@ import {
   Zap,
   RefreshCw,
   XCircle,
+  HelpCircle,
+  ChevronDown,
+  ChevronUp,
 } from "lucide-react";
 import { GameMode } from "@/lib/store";
 import { sounds } from "@/lib/sound";
@@ -34,6 +37,16 @@ interface ActiveUserBet {
   amount: number; // Credited stake in pool
 }
 
+interface Particle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  alpha: number;
+  size: number;
+  color: string;
+}
+
 export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemoRefund }: TargetCrashProps) {
   const { isConnected } = useAccount();
 
@@ -41,6 +54,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
   const [roundNumber, setRoundNumber] = useState<number>(312);
   const [status, setStatus] = useState<RoundStatus>("COUNTDOWN");
   const [timeLeft, setTimeLeft] = useState<number>(20);
+  const [isHowItWorksOpen, setIsHowItWorksOpen] = useState<boolean>(false);
 
   // Targets & Choice
   const [selectedTarget, setSelectedTarget] = useState<number>(1.50);
@@ -75,6 +89,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const animationFrameRef = useRef<number | null>(null);
   const startTimeRef = useRef<number>(0);
+  const particlesRef = useRef<Particle[]>([]);
 
   // Countdown timer loop with dynamic peer order flow
   useEffect(() => {
@@ -118,6 +133,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
   const triggerRocketLaunch = () => {
     setStatus("FLYING");
     setLastWon(null);
+    particlesRef.current = [];
 
     const curTotal = weightOver + weightUnder;
     const curNet = +(curTotal * 0.95).toFixed(2);
@@ -138,7 +154,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
     runRocketFlight(generatedCrash);
   };
 
-  // 60FPS Canvas Animation
+  // 60FPS Canvas Animation with Thruster Particles
   const runRocketFlight = (targetCrash: number) => {
     startTimeRef.current = performance.now();
 
@@ -225,6 +241,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
       setLastWon(null);
       setMultiplier(1.0);
       setCrashPoint(null);
+      particlesRef.current = [];
 
       // Next round pool
       setWeightOver(Math.floor(Math.random() * 200) + 400);
@@ -232,7 +249,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
     }, 5000);
   };
 
-  // Canvas drawing routine
+  // Canvas drawing routine with starry background and thruster particles
   const drawCanvas = (
     ctx: CanvasRenderingContext2D,
     width: number,
@@ -244,8 +261,8 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
   ) => {
     ctx.clearRect(0, 0, width, height);
 
-    // Grid lines
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.05)";
+    // Subtle dark space background with grid
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.04)";
     ctx.lineWidth = 1;
     for (let x = 0; x < width; x += 60) {
       ctx.beginPath();
@@ -260,10 +277,10 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
       ctx.stroke();
     }
 
-    // Target horizon line
+    // Target horizon line (Neon Gold)
     const targetY = height - 40 - (selectedTarget / Math.max(selectedTarget * 1.4, finalCrash)) * (height - 90);
-    ctx.strokeStyle = "rgba(245, 158, 11, 0.4)";
-    ctx.setLineDash([6, 6]);
+    ctx.strokeStyle = "rgba(245, 158, 11, 0.5)";
+    ctx.setLineDash([8, 6]);
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.moveTo(0, targetY);
@@ -271,19 +288,54 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
     ctx.stroke();
     ctx.setLineDash([]);
 
+    // Target label badge
     ctx.fillStyle = "#F59E0B";
     ctx.font = "bold 11px monospace";
-    ctx.fillText(`TARGET: ${selectedTarget.toFixed(2)}x`, 16, targetY - 6);
+    ctx.fillText(`🎯 TARGET HORIZON: ${selectedTarget.toFixed(2)}x`, 16, targetY - 6);
 
-    // Rocket trajectory curve
+    // Rocket trajectory curve coordinates
     const startX = 40;
     const startY = height - 30;
     const endX = startX + progress * (width - 120);
     const endY = startY - Math.pow(progress, 1.6) * (height - 90);
 
+    // Add engine flame exhaust particles during flight
+    if (!isCrashed && progress > 0.05 && progress < 1) {
+      for (let i = 0; i < 3; i++) {
+        particlesRef.current.push({
+          x: endX - 10,
+          y: endY + 8,
+          vx: -(Math.random() * 3 + 1),
+          vy: Math.random() * 2 - 1,
+          alpha: 1,
+          size: Math.random() * 4 + 2,
+          color: Math.random() > 0.5 ? "#FF5722" : "#FFC107",
+        });
+      }
+    }
+
+    // Update & draw flame particles
+    for (let i = particlesRef.current.length - 1; i >= 0; i--) {
+      const p = particlesRef.current[i];
+      p.x += p.vx;
+      p.y += p.vy;
+      p.alpha -= 0.05;
+      if (p.alpha <= 0) {
+        particlesRef.current.splice(i, 1);
+        continue;
+      }
+      ctx.fillStyle = p.color;
+      ctx.globalAlpha = p.alpha;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+
+    // Trajectory curve
     const grad = ctx.createLinearGradient(startX, startY, endX, endY);
     grad.addColorStop(0, "rgba(0, 231, 1, 0)");
-    grad.addColorStop(1, isCrashed ? "rgba(239, 68, 68, 0.8)" : "rgba(0, 231, 1, 0.8)");
+    grad.addColorStop(1, isCrashed ? "rgba(239, 68, 68, 0.9)" : "rgba(0, 231, 1, 0.9)");
 
     ctx.strokeStyle = grad;
     ctx.lineWidth = 4;
@@ -292,15 +344,16 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
     ctx.quadraticCurveTo(startX + (endX - startX) * 0.4, startY, endX, endY);
     ctx.stroke();
 
+    // Rocket or Explosion icon
     if (!isCrashed) {
       ctx.save();
       ctx.translate(endX, endY);
       ctx.rotate(-0.35);
-      ctx.font = "24px sans-serif";
+      ctx.font = "26px sans-serif";
       ctx.fillText("🚀", -12, 10);
       ctx.restore();
     } else {
-      ctx.font = "32px sans-serif";
+      ctx.font = "34px sans-serif";
       ctx.fillText("💥", endX - 16, endY + 12);
     }
   };
@@ -426,10 +479,12 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
           {/* Header */}
           <div className="flex flex-wrap items-center justify-between border-b border-clash-border/60 pb-4 gap-3">
             <div className="flex items-center gap-2.5">
-              <Rocket className="h-6 w-6 text-clash-green" />
+              <div className="h-10 w-10 rounded-2xl bg-clash-saffron/10 border border-clash-saffron/30 flex items-center justify-center text-clash-saffron shadow-[0_0_15px_rgba(255,87,34,0.2)]">
+                <Rocket className="h-5 w-5" />
+              </div>
               <div>
                 <div className="flex items-center gap-2">
-                  <h2 className="text-xl font-extrabold text-white">Target Crash Arena</h2>
+                  <h2 className="text-xl font-black text-white">Target Crash Arena</h2>
                   <span className="font-mono text-xs font-bold text-clash-muted px-2 py-0.5 rounded-md bg-clash-dark border border-clash-border">
                     Round #{roundNumber}
                   </span>
@@ -565,7 +620,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
           )}
 
           {/* Canvas Rocket Arena */}
-          <div className="relative w-full h-[320px] my-4 overflow-hidden rounded-2xl bg-clash-dark/80 border border-clash-border/40">
+          <div className="relative w-full h-[320px] my-4 overflow-hidden rounded-2xl bg-clash-dark/95 border border-clash-border/40">
             <canvas ref={canvasRef} width={800} height={320} className="w-full h-full block" />
 
             {/* Live Multiplier Overlay */}
@@ -601,9 +656,14 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
 
           {/* Target Selector */}
           <div className="mb-4">
-            <label className="text-xs font-semibold uppercase tracking-wider text-clash-muted block mb-2">
-              Select Multiplier Horizon:
-            </label>
+            <div className="flex items-center justify-between mb-2">
+              <label className="text-xs font-semibold uppercase tracking-wider text-clash-muted">
+                Select Multiplier Horizon:
+              </label>
+              <span className="text-[11px] text-clash-gold font-mono">
+                Win Condition: OVER wins if rocket &ge; {selectedTarget.toFixed(2)}x
+              </span>
+            </div>
             <div className="grid grid-cols-4 gap-2">
               {[1.50, 2.00, 3.00, 5.00].map((t) => (
                 <button
@@ -637,10 +697,10 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
             >
               <div className="flex items-center gap-2">
                 <span>🚀</span>
-                <span>OVER {selectedTarget.toFixed(2)}x</span>
+                <span>OVER {selectedTarget.toFixed(2)}x (Reaches Target)</span>
               </div>
               <div className="font-mono text-[11px] text-clash-muted flex items-center gap-2">
-                <span>Pays {overOdds}x</span>
+                <span className="text-clash-green font-bold">Pays {overOdds}x</span>
               </div>
               {userBet?.choice === "OVER" && (
                 <span className="absolute top-2 right-2 text-[10px] font-mono font-bold bg-clash-green text-black px-2 py-0.5 rounded-full">
@@ -662,13 +722,13 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
             >
               <div className="flex items-center gap-2">
                 <span>💥</span>
-                <span>UNDER {selectedTarget.toFixed(2)}x</span>
+                <span>UNDER {selectedTarget.toFixed(2)}x (Crashes Early)</span>
               </div>
               <div className="font-mono text-[11px] text-clash-muted flex items-center gap-2">
-                <span>Pays {underOdds}x</span>
+                <span className="text-clash-saffron font-bold">Pays {underOdds}x</span>
               </div>
               {userBet?.choice === "UNDER" && (
-                <span className="absolute top-2 right-2 text-[10px] font-mono font-bold bg-clash-saffron text-black px-2 py-0.5 rounded-full">
+                <span className="absolute top-2 right-2 text-[10px] font-mono font-bold bg-clash-saffron text-white px-2 py-0.5 rounded-full">
                   Stake: {userBet.amount}
                 </span>
               )}
@@ -759,33 +819,40 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
             </div>
           </div>
 
-          {/* Zero House Risk Architecture Explainer */}
-          <div className="mt-4 rounded-2xl border border-clash-border/70 bg-clash-dark/60 p-4 text-xs">
-            <div className="flex items-center gap-2 font-bold text-white mb-2">
-              <ShieldCheck className="h-4 w-4 text-clash-green" />
-              <span>Zero House Risk Law (100% Peer-to-Peer Escrow vs Traditional Casino Crash)</span>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-clash-muted mb-2">
-              <div className="rounded-xl bg-black/40 p-3 border border-red-500/20">
-                <div className="font-bold text-red-400 flex items-center gap-1 mb-1">
-                  <span>❌ Traditional Casino Crash (Insolvent Model)</span>
+          {/* Collapsible How Target Crash Works */}
+          <div className="mt-4 rounded-2xl border border-clash-border/70 bg-clash-dark/60 overflow-hidden text-xs">
+            <button
+              onClick={() => setIsHowItWorksOpen((prev) => !prev)}
+              className="w-full p-4 flex items-center justify-between text-left hover:bg-clash-dark/80 transition-colors"
+            >
+              <div className="flex items-center gap-2 font-bold text-white">
+                <HelpCircle className="h-4 w-4 text-clash-green" />
+                <span>How Target Crash AMM Works (Quick Guide)</span>
+              </div>
+              {isHowItWorksOpen ? <ChevronUp className="h-4 w-4 text-clash-muted" /> : <ChevronDown className="h-4 w-4 text-clash-muted" />}
+            </button>
+
+            {isHowItWorksOpen && (
+              <div className="p-4 pt-0 border-t border-clash-border/40 space-y-3 text-clash-muted leading-relaxed">
+                <p>
+                  In traditional crash, degens bet against the house. If everybody cashes out early at 1.50x, the casino bleeds money.
+                  On <strong>Clash99</strong>, Over and Under players duel directly in a <strong>Parimutuel AMM pool</strong>:
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  <div className="rounded-xl bg-black/40 p-3 border border-clash-green/20">
+                    <strong className="text-clash-green block mb-1">🚀 Back OVER</strong>
+                    <span>You win if the rocket reaches your chosen target or higher. Paid by the losing Under bets.</span>
+                  </div>
+                  <div className="rounded-xl bg-black/40 p-3 border border-clash-saffron/20">
+                    <strong className="text-clash-saffron block mb-1">💥 Back UNDER</strong>
+                    <span>You win if the rocket crashes before reaching your chosen target. Paid by the losing Over bets.</span>
+                  </div>
                 </div>
-                <p className="text-[11px] leading-relaxed">
-                  Players bet against the house. If all players cash out early at 1.50x or 2.00x, the house must pay profits directly out of its bankroll. If the rocket flies high, the house bleeds money and can go bankrupt!
+                <p className="text-[11px] text-clash-gold">
+                  🛡️ <strong>Zero House Risk:</strong> Platform takes a 5% rake and distributes the 95% net pot exclusively to the winning side.
                 </p>
               </div>
-              <div className="rounded-xl bg-black/40 p-3 border border-clash-green/20">
-                <div className="font-bold text-clash-green flex items-center gap-1 mb-1">
-                  <span>✅ Clash99 P2P Parimutuel Pool ($0.00 Risk)</span>
-                </div>
-                <p className="text-[11px] leading-relaxed">
-                  100% Peer-to-Peer. Winner payouts are funded 100% by the losing opposing pool minus guaranteed 5% platform fee. The house never takes any risk and never pays a single coin out of pocket!
-                </p>
-              </div>
-            </div>
-            <p className="border-t border-clash-border/40 pt-2 text-[11px] text-clash-muted">
-              🎯 <strong>Market Balance Opportunity:</strong> When one option is overloaded, the opposite option pays massive multipliers funded directly by the losing pool!
-            </p>
+            )}
           </div>
         </div>
       </div>

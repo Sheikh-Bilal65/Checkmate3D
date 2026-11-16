@@ -59,11 +59,18 @@ body {
 
 .coin-front {
   background: radial-gradient(circle at 35% 35%, #FDE047, #F59E0B 55%, #B45309 85%, #78350F 100%);
+  border: 4px solid #F59E0B;
   transform: rotateY(0deg);
 }
 
 .coin-back {
-  background: radial-gradient(circle at 35% 35%, #FDE047, #D97706 55%, #92400E 85%, #451A03 100%);
+  background: radial-gradient(circle at 35% 35%, #BFDBFE, #3B82F6 55%, #1D4ED8 85%, #1E3A8A 100%);
+  border: 4px solid #60A5FA;
+  box-shadow: 
+    inset 0 0 15px rgba(255, 255, 255, 0.4),
+    inset 0 0 30px rgba(30, 64, 175, 0.8),
+    0 0 25px rgba(59, 130, 246, 0.35),
+    0 15px 25px rgba(0, 0, 0, 0.6);
   transform: rotateY(180deg);
 }
 

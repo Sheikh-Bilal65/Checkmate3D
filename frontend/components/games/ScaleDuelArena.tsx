@@ -13,6 +13,10 @@ import {
   Sparkles,
   RefreshCw,
   XCircle,
+  HelpCircle,
+  ChevronDown,
+  ChevronUp,
+  Users,
 } from "lucide-react";
 import { GameMode } from "@/lib/store";
 import { sounds } from "@/lib/sound";
@@ -49,6 +53,7 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
   const [roundNumber, setRoundNumber] = useState<number>(481);
   const [status, setStatus] = useState<RoundStatus>("COUNTDOWN");
   const [timeLeft, setTimeLeft] = useState<number>(18);
+  const [isHowItWorksOpen, setIsHowItWorksOpen] = useState<boolean>(false);
 
   // Wager & User Choices
   const [selectedWager, setSelectedWager] = useState<number>(50);
@@ -416,10 +421,11 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
       )}
 
       {/* Center 3D Balance Scale / Seesaw Visual Stage */}
-      <div className="my-6 rounded-3xl border border-clash-border/70 bg-gradient-to-b from-clash-dark/90 to-clash-card/90 p-6 relative overflow-hidden shadow-inner">
+      <div className="my-6 rounded-3xl border border-clash-border/70 bg-gradient-to-b from-clash-dark/95 to-clash-card/90 p-6 relative overflow-hidden shadow-inner">
         <div className="text-center mb-2">
-          <span className="text-[11px] uppercase tracking-wider font-extrabold text-clash-muted">
-            Live Peer Weight Distribution (1:1 Equilibrium Target)
+          <span className="text-[11px] uppercase tracking-wider font-extrabold text-clash-muted flex items-center justify-center gap-1">
+            <span>Live Peer Weight Distribution</span>
+            <span className="text-clash-gold font-mono font-bold">({tiltAngle.toFixed(1)}° Tilt)</span>
           </span>
         </div>
 
@@ -671,6 +677,42 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
             </button>
           )}
         </div>
+      </div>
+
+      {/* Collapsible How Scale Duel Works */}
+      <div className="mb-6 rounded-2xl border border-clash-border/70 bg-clash-dark/60 overflow-hidden text-xs">
+        <button
+          onClick={() => setIsHowItWorksOpen((prev) => !prev)}
+          className="w-full p-4 flex items-center justify-between text-left hover:bg-clash-dark/80 transition-colors"
+        >
+          <div className="flex items-center gap-2 font-bold text-white">
+            <HelpCircle className="h-4 w-4 text-clash-gold" />
+            <span>How Scale Duel AMM Works (Quick Guide)</span>
+          </div>
+          {isHowItWorksOpen ? <ChevronUp className="h-4 w-4 text-clash-muted" /> : <ChevronDown className="h-4 w-4 text-clash-muted" />}
+        </button>
+
+        {isHowItWorksOpen && (
+          <div className="p-4 pt-0 border-t border-clash-border/40 space-y-3 text-clash-muted leading-relaxed">
+            <p>
+              In traditional sportsbooks or casinos, the bookmaker quotes artificial spreads to guarantee their margin.
+              On <strong>Scale Duel</strong>, the balance beam tilts dynamically based on real peer bets:
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+              <div className="rounded-xl bg-black/40 p-3 border border-clash-green/20">
+                <strong className="text-clash-green block mb-1">🚀 Back BULL (UP)</strong>
+                <span>Predicts market index goes up. When Bull is under-allocated, you get high-multiplier returns.</span>
+              </div>
+              <div className="rounded-xl bg-black/40 p-3 border border-red-500/20">
+                <strong className="text-red-400 block mb-1">💥 Back BEAR (DOWN)</strong>
+                <span>Predicts market index goes down. When Bear is under-allocated, you get high-multiplier returns.</span>
+              </div>
+            </div>
+            <p className="text-[11px] text-clash-gold">
+              ⚖️ <strong>Arbitrage & Balance:</strong> Check the golden &quot;High-Yield Market Opportunity&quot; card to back the lighter side and exploit crowded trades.
+            </p>
+          </div>
+        )}
       </div>
 
       {/* Transparent Zero-House-Risk Architecture Assurance */}
