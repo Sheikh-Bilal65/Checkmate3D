@@ -8,9 +8,13 @@ Clash99 is an ultra-fast, censorship-immune, provably fair Web3 betting arena de
 
 ## 🚀 Key Architectural Breakthroughs
 
-1. **Zero Bankroll Risk (The P2P Escrow Model):**
-   * Traditional casinos need \$50K+ in liquidity and risk going broke if a whale hits a 100x multiplier.
-   * In Clash99, winners are paid **strictly from losers' stakes**. The platform takes a 5% rake regardless of who wins.
+1. **Zero Bankroll Risk (Strict 100% P2P & Parimutuel Escrow):**
+   * Traditional casinos act as counterparties and risk bankruptcy if players win.
+   * In Clash99, the platform is **strictly an escrow and matching engine**.
+   * Every game is dual-sided (Over vs Under, Heads vs Tails, Team A vs Team B).
+   * **The winner is paid 100% from the losing player's stake.**
+   * The house takes a guaranteed 5% platform fee on every game.
+   * **House risk is mathematically $0.00 under all conditions.**
 2. **Untraceable Stealth Treasury:**
    * Eliminates the risk of account freezes (e.g. Binance KYC).
    * Smart contracts automatically sweep collected platform fees to an air-gapped cold wallet when balance thresholds are reached.
