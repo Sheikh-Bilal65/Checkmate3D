@@ -69,6 +69,24 @@ interface ShrapnelPiece {
   alpha: number;
 }
 
+// Calibrates baseline peer pool liquidity to match the mathematical probability of the selected target
+function getInitialPoolForTarget(target: number): { over: number; under: number } {
+  // Baseline probability P(reach target T) = 1 / T
+  // At 2.00x: ~50% / ~50% (fair parity duel)
+  // At 3.00x: ~33% / ~67%
+  // At 5.00x: ~20% / ~80%
+  // At 10.00x: ~10% / ~90%
+  const probOver = Math.max(0.08, Math.min(0.52, 1 / target));
+  const totalBase = 1000;
+  const baseOver = Math.round(totalBase * probOver);
+  const baseUnder = totalBase - baseOver;
+  const jitter = Math.floor(Math.random() * 40) - 20;
+  return {
+    over: Math.max(75, baseOver + jitter),
+    under: Math.max(125, baseUnder - jitter),
+  };
+}
+
 export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemoRefund }: TargetCrashProps) {
   const { isConnected } = useAccount();
 
@@ -78,14 +96,14 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
   const [timeLeft, setTimeLeft] = useState<number>(20);
   const [isHowItWorksOpen, setIsHowItWorksOpen] = useState<boolean>(false);
 
-  // Targets & Choice
-  const [selectedTarget, setSelectedTarget] = useState<number>(1.50);
+  // Targets & Choice (Default to 2.00x True 50/50 Parity; minimum horizon is 2.00x to prevent "too easy" farming)
+  const [selectedTarget, setSelectedTarget] = useState<number>(2.00);
   const [selectedWager, setSelectedWager] = useState<number>(50);
   const [userBet, setUserBet] = useState<ActiveUserBet | null>(null);
 
-  // Dynamic Parimutuel Pool weights (OVER vs UNDER)
-  const [weightOver, setWeightOver] = useState<number>(650);
-  const [weightUnder, setWeightUnder] = useState<number>(450);
+  // Dynamic Parimutuel Pool weights (OVER vs UNDER) - calibrated to 2.00x 50/50 duel
+  const [weightOver, setWeightOver] = useState<number>(510);
+  const [weightUnder, setWeightUnder] = useState<number>(490);
 
   // Mathematical Parimutuel Calculations (100% Peer-to-Peer, $0.00 House Risk, Zero House Subsidy)
   const totalPool = weightOver + weightUnder;
@@ -352,9 +370,10 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
       shockwaveRef.current = 0;
       screenShakeRef.current = 0;
 
-      // Next round pool
-      setWeightOver(Math.floor(Math.random() * 200) + 400);
-      setWeightUnder(Math.floor(Math.random() * 200) + 400);
+      // Next round pool calibrated to selected target horizon (≥ 2.00x)
+      const nextPool = getInitialPoolForTarget(selectedTarget);
+      setWeightOver(nextPool.over);
+      setWeightUnder(nextPool.under);
     }, 5000);
   };
 
@@ -811,6 +830,21 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
     }
   };
 
+  // Switch or set target multiplier horizon (Minimum 2.00x enforced to eliminate "too easy" farming)
+  const handleSelectTarget = (target: number) => {
+    if (status === "FLYING") return;
+    const clamped = Math.max(2.0, +(Math.round(target * 100) / 100).toFixed(2));
+    setSelectedTarget(clamped);
+    sounds.playTick();
+
+    // Dynamically recalibrate simulated peer pool to match this horizon if user has not placed a bet yet
+    if (!userBet) {
+      const p = getInitialPoolForTarget(clamped);
+      setWeightOver(p.over);
+      setWeightUnder(p.under);
+    }
+  };
+
   // Switch active choice between OVER and UNDER before launch
   const handleSwitchChoice = () => {
     if (!userBet) return;
@@ -1131,31 +1165,77 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
             </div>
           </div>
 
-          {/* Target Selector */}
+          {/* Target Multiplier Horizon Selector (Minimum 2.00x - Eliminates "Too Easy" Low Horizons) */}
           <div className="mb-4">
-            <div className="flex items-center justify-between mb-2">
-              <label className="text-xs font-semibold uppercase tracking-wider text-clash-muted">
-                Select Multiplier Horizon:
-              </label>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+              <div className="flex items-center gap-2">
+                <label className="text-xs font-black uppercase tracking-wider text-clash-muted">
+                  Select Multiplier Horizon:
+                </label>
+                <span className="text-[10px] font-mono font-bold text-emerald-400 bg-emerald-950/60 border border-emerald-500/40 px-2 py-0.5 rounded-full flex items-center gap-1">
+                  <ShieldCheck className="h-3 w-3 text-emerald-400" />
+                  <span>Min 2.00x (Fair 50/50 Parity)</span>
+                </span>
+              </div>
               <span className="text-[11px] text-clash-gold font-mono">
                 Win Condition: OVER wins if rocket &ge; {selectedTarget.toFixed(2)}x
               </span>
             </div>
-            <div className="grid grid-cols-4 gap-2">
-              {[1.50, 2.00, 3.00, 5.00].map((t) => (
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              {[
+                { t: 2.00, label: "50/50 Classic Duel", badge: "Double-Up" },
+                { t: 3.00, label: "Triple Apogee", badge: "3x Return" },
+                { t: 5.00, label: "Stratosphere", badge: "5x High-Yield" },
+                { t: 10.00, label: "Moonshot Orbit", badge: "10x Longshot" },
+              ].map(({ t, label, badge }) => (
                 <button
                   key={t}
                   disabled={status === "FLYING"}
-                  onClick={() => setSelectedTarget(t)}
-                  className={`py-2.5 rounded-xl text-xs font-mono font-bold border transition-all ${
+                  onClick={() => handleSelectTarget(t)}
+                  className={`py-3 px-3 rounded-2xl text-xs font-mono font-black border transition-all flex flex-col items-center justify-center gap-1 ${
                     selectedTarget === t
-                      ? "bg-clash-gold/20 border-clash-gold text-clash-gold shadow-sm"
-                      : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
+                      ? "bg-clash-gold/25 border-clash-gold text-clash-gold shadow-[0_0_20px_rgba(245,158,11,0.3)] ring-1 ring-clash-gold"
+                      : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white hover:border-clash-border/90"
                   }`}
                 >
-                  🎯 {t.toFixed(2)}x
+                  <div className="flex items-center gap-1.5 text-sm sm:text-base font-extrabold text-white">
+                    <span>🎯</span>
+                    <span>{t.toFixed(2)}x</span>
+                  </div>
+                  <div className="flex items-center gap-1 text-[10px] font-sans font-bold">
+                    <span className="text-clash-muted">{label}</span>
+                    <span className="text-clash-gold font-mono bg-clash-dark px-1.5 py-0.5 rounded border border-clash-border/60">
+                      {badge}
+                    </span>
+                  </div>
                 </button>
               ))}
+            </div>
+
+            {/* Custom Multiplier Horizon Input */}
+            <div className="mt-2.5 flex items-center justify-between rounded-xl bg-clash-dark/60 border border-clash-border/60 px-3.5 py-2 text-xs">
+              <span className="text-clash-muted text-[11px] font-semibold">
+                Or Set Custom Horizon (&ge; 2.00x):
+              </span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="number"
+                  min="2.00"
+                  max="100.00"
+                  step="0.50"
+                  value={selectedTarget}
+                  disabled={status === "FLYING"}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    if (!isNaN(val)) {
+                      handleSelectTarget(val);
+                    }
+                  }}
+                  className="w-20 rounded-lg bg-clash-card border border-clash-border px-2 py-1 text-xs font-mono font-bold text-clash-gold text-center focus:outline-none focus:border-clash-gold"
+                />
+                <span className="font-mono text-xs font-bold text-clash-muted">x</span>
+              </div>
             </div>
           </div>
 
