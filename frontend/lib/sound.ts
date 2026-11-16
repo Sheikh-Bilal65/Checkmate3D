@@ -158,6 +158,58 @@ class SoundManager {
       });
     } catch {}
   }
+
+  // Rocket Supersonic Afterburner Thruster Launch Sound
+  public playRocketLaunch() {
+    try {
+      this.initCtx();
+      if (!this.ctx) return;
+      this.hapticImpact();
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+
+      osc.type = "sawtooth";
+      osc.frequency.setValueAtTime(80, now);
+      osc.frequency.exponentialRampToValueAtTime(320, now + 0.6);
+
+      gain.gain.setValueAtTime(0.12, now);
+      gain.gain.exponentialRampToValueAtTime(0.01, now + 0.8);
+
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+
+      osc.start(now);
+      osc.stop(now + 0.85);
+    } catch {}
+  }
+
+  // Terminal Crash Shockwave Explosion Sound
+  public playExplosion() {
+    try {
+      this.initCtx();
+      if (!this.ctx) return;
+      this.hapticImpact();
+      const now = this.ctx.currentTime;
+
+      // Dual Sub-Bass Impact + Crackle
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+
+      osc.type = "sawtooth";
+      osc.frequency.setValueAtTime(160, now);
+      osc.frequency.exponentialRampToValueAtTime(35, now + 0.35);
+
+      gain.gain.setValueAtTime(0.22, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
+
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+
+      osc.start(now);
+      osc.stop(now + 0.45);
+    } catch {}
+  }
 }
 
 export const sounds = new SoundManager();

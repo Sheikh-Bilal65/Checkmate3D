@@ -445,11 +445,25 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
               transform: `rotate(${tiltAngle}deg)`,
             }}
           >
-            {/* Left Pan (BULL) */}
-            <div className="relative -ml-4 flex flex-col items-center">
-              <div className="h-14 w-0.5 bg-clash-border" />
-              <div className="w-24 sm:w-28 rounded-2xl border border-clash-green/50 bg-clash-dark/95 p-2 text-center shadow-[0_0_20px_rgba(0,231,1,0.25)]">
-                <div className="text-[10px] font-extrabold text-clash-green flex items-center justify-center gap-1">
+            {/* Left Pan (BULL) - Gravity aligned with inverse rotation */}
+            <div
+              className="relative -ml-4 flex flex-col items-center origin-top transition-transform duration-500 ease-out"
+              style={{
+                transform: `rotate(${-tiltAngle}deg)`,
+              }}
+            >
+              <div className="h-14 w-0.5 bg-gradient-to-b from-clash-green/80 to-clash-border" />
+              <div className="w-24 sm:w-28 rounded-2xl border border-clash-green/50 bg-clash-dark/95 p-2 text-center shadow-[0_0_20px_rgba(0,231,1,0.25)] relative">
+                {/* Visual Brass Coin Stack Indicator */}
+                <div className="absolute -top-3 left-1/2 -translate-x-1/2 flex items-center justify-center gap-0.5">
+                  {Array.from({ length: Math.min(5, Math.ceil(weightBull / 200)) }).map((_, i) => (
+                    <span
+                      key={i}
+                      className="h-2 w-3.5 rounded-sm bg-gradient-to-r from-emerald-400 to-green-500 border border-emerald-300 shadow-sm"
+                    />
+                  ))}
+                </div>
+                <div className="text-[10px] font-extrabold text-clash-green flex items-center justify-center gap-1 mt-1">
                   <TrendingUp className="h-3 w-3" />
                   <span>BULL (UP)</span>
                 </div>
@@ -462,11 +476,25 @@ export function ScaleDuelArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDem
               </div>
             </div>
 
-            {/* Right Pan (BEAR) */}
-            <div className="relative -mr-4 flex flex-col items-center">
-              <div className="h-14 w-0.5 bg-clash-border" />
-              <div className="w-24 sm:w-28 rounded-2xl border border-red-500/50 bg-clash-dark/95 p-2 text-center shadow-[0_0_20px_rgba(239,68,68,0.25)]">
-                <div className="text-[10px] font-extrabold text-red-500 flex items-center justify-center gap-1">
+            {/* Right Pan (BEAR) - Gravity aligned with inverse rotation */}
+            <div
+              className="relative -mr-4 flex flex-col items-center origin-top transition-transform duration-500 ease-out"
+              style={{
+                transform: `rotate(${-tiltAngle}deg)`,
+              }}
+            >
+              <div className="h-14 w-0.5 bg-gradient-to-b from-red-500/80 to-clash-border" />
+              <div className="w-24 sm:w-28 rounded-2xl border border-red-500/50 bg-clash-dark/95 p-2 text-center shadow-[0_0_20px_rgba(239,68,68,0.25)] relative">
+                {/* Visual Brass Coin Stack Indicator */}
+                <div className="absolute -top-3 left-1/2 -translate-x-1/2 flex items-center justify-center gap-0.5">
+                  {Array.from({ length: Math.min(5, Math.ceil(weightBear / 200)) }).map((_, i) => (
+                    <span
+                      key={i}
+                      className="h-2 w-3.5 rounded-sm bg-gradient-to-r from-red-400 to-rose-600 border border-rose-300 shadow-sm"
+                    />
+                  ))}
+                </div>
+                <div className="text-[10px] font-extrabold text-red-500 flex items-center justify-center gap-1 mt-1">
                   <TrendingDown className="h-3 w-3" />
                   <span>BEAR (DOWN)</span>
                 </div>

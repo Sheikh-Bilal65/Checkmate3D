@@ -233,7 +233,20 @@ export function HowItWorksModal({ isOpen, onClose }: HowItWorksModalProps) {
                   <span className="font-extrabold text-white text-sm">3. Target Crash (Over vs Under)</span>
                 </div>
                 <p className="text-clash-muted leading-relaxed">
-                  Select a multiplier horizon (e.g. 1.50x, 2.00x, 3.00x). Predict whether the rocket flies <strong className="text-clash-green">OVER</strong> the target altitude or crashes <strong className="text-clash-saffron">UNDER</strong> it. Unlike traditional crash where the house bleeds money, Over bettors and Under bettors duel each other in a pure peer pool.
+                  Select a multiplier horizon (e.g. 1.50x, 2.00x, 3.00x). Predict whether the supersonic rocket flies <strong className="text-clash-green">OVER</strong> the target altitude or crashes <strong className="text-clash-saffron">UNDER</strong> it. Features 60FPS procedural vector aerospace physics, Mach shock diamonds, and zero house bankruptcy risk.
+                </p>
+              </div>
+
+              {/* Cricket Pools */}
+              <div className="rounded-2xl bg-clash-dark/70 border border-clash-border p-4 space-y-2 text-xs">
+                <div className="flex items-center gap-2">
+                  <div className="h-7 w-7 rounded-lg bg-blue-500/10 border border-blue-500/30 flex items-center justify-center text-blue-400">
+                    <Zap className="h-4 w-4" />
+                  </div>
+                  <span className="font-extrabold text-white text-sm">4. Cricket Pools & Micro-Over Predictors</span>
+                </div>
+                <p className="text-clash-muted leading-relaxed">
+                  Real-time live cricket sports markets (ICC World Cup, IPL, Lord's, and MCG). Connects to our ultra-fast low-latency telemetry feed (14ms) displaying live ball-by-ball scoreboards, run rates, on-pitch batsmen stats, and dynamic peer parimutuel liquidity.
                 </p>
               </div>
             </div>

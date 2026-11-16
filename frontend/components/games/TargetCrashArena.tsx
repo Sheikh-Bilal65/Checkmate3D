@@ -192,6 +192,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
       "info"
     );
 
+    sounds.playRocketLaunch();
     runRocketFlight(generatedCrash);
   };
 
@@ -232,6 +233,7 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
 
   // Realistic Crash Sequence: camera trauma shake, shrapnel dispersion, fireball shockwave
   const handleCrashImpact = (finalCrash: number, impactTime: number) => {
+    sounds.playExplosion();
     screenShakeRef.current = 14;
     shockwaveRef.current = 2;
 
