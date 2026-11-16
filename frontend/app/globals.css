@@ -121,3 +121,44 @@ body {
 .animate-coin-tails {
   animation: coinFlipHighTails 2s cubic-bezier(0.2, 0.8, 0.3, 1) forwards;
 }
+
+/* 3D Scale Duel & Dynamic Seesaw Animation */
+.scale-fulcrum {
+  transform-origin: center center;
+  transition: transform 0.6s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.vip-shimmer {
+  background: linear-gradient(
+    90deg,
+    rgba(245, 158, 11, 0.1) 0%,
+    rgba(255, 215, 0, 0.4) 50%,
+    rgba(245, 158, 11, 0.1) 100%
+  );
+  background-size: 200% 100%;
+  animation: shimmerVIP 2.5s infinite linear;
+}
+
+@keyframes shimmerVIP {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+@keyframes pulseUrgentRing {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.9;
+  }
+  50% {
+    transform: scale(1.08);
+    opacity: 0.4;
+  }
+}
+
+.animate-pulse-urgent {
+  animation: pulseUrgentRing 1s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}

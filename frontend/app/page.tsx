@@ -7,8 +7,9 @@ import { ConversionModal } from "@/components/ConversionModal";
 import { CoinFlipArena } from "@/components/games/CoinFlipArena";
 import { TargetCrashArena } from "@/components/games/TargetCrashArena";
 import { CricketPool } from "@/components/games/CricketPool";
+import { ScaleDuelArena } from "@/components/games/ScaleDuelArena";
 import { useClashStore } from "@/lib/store";
-import { Coins, Rocket, Trophy, Swords, Shield, Zap, Lock, Crosshair } from "lucide-react";
+import { Coins, Rocket, Trophy, Swords, Shield, Zap, Lock, Crosshair, Scale } from "lucide-react";
 
 export default function Home() {
   const {
@@ -24,7 +25,7 @@ export default function Home() {
     recordDemoLoss,
   } = useClashStore();
 
-  const [activeTab, setActiveTab] = useState<"coinflip" | "crash" | "cricket">("coinflip");
+  const [activeTab, setActiveTab] = useState<"scale" | "coinflip" | "crash" | "cricket">("scale");
 
   return (
     <div className="flex min-h-screen flex-col bg-clash-dark text-white">
@@ -91,6 +92,18 @@ export default function Home() {
         {/* Game Navigation Tabs */}
         <div className="flex items-center gap-2 mb-6 border-b border-clash-border pb-3 overflow-x-auto no-scrollbar">
           <button
+            onClick={() => setActiveTab("scale")}
+            className={`flex items-center gap-2 rounded-xl px-5 py-2.5 text-xs sm:text-sm font-extrabold transition-all shrink-0 ${
+              activeTab === "scale"
+                ? "bg-clash-gold text-black shadow-[0_0_20px_rgba(245,158,11,0.4)]"
+                : "bg-clash-card border border-clash-border text-clash-muted hover:text-white"
+            }`}
+          >
+            <Scale className="h-4 w-4" />
+            <span>Scale Duel (Balanced 1:1)</span>
+          </button>
+
+          <button
             onClick={() => setActiveTab("coinflip")}
             className={`flex items-center gap-2 rounded-xl px-5 py-2.5 text-xs sm:text-sm font-extrabold transition-all shrink-0 ${
               activeTab === "coinflip"
@@ -129,6 +142,15 @@ export default function Home() {
 
         {/* Active Game Arena */}
         <div className="min-h-[480px]">
+          {activeTab === "scale" && (
+            <ScaleDuelArena
+              mode={mode}
+              demoBalance={demoBalance}
+              onDemoWin={recordDemoWin}
+              onDemoLoss={recordDemoLoss}
+            />
+          )}
+
           {activeTab === "coinflip" && (
             <CoinFlipArena
               mode={mode}
