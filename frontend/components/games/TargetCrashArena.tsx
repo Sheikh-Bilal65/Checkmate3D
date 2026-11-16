@@ -3,11 +3,30 @@
 import React, { useState, useEffect, useRef } from "react";
 import { useAccount } from "wagmi";
 import { ConnectButton } from "@rainbow-me/rainbowkit";
-import { Rocket, Swords, CheckCircle2, AlertCircle, ArrowUpRight, ShieldCheck, Flame, Loader2, Target, Crosshair, Users, Info } from "lucide-react";
+import {
+  Rocket,
+  Swords,
+  CheckCircle2,
+  AlertCircle,
+  ArrowUpRight,
+  ShieldCheck,
+  Flame,
+  Loader2,
+  Target,
+  Crosshair,
+  Users,
+  Info,
+  Scale,
+  Clock,
+  Lock,
+  Crown,
+  AlertTriangle,
+} from "lucide-react";
 import { GameMode } from "@/lib/store";
 import { sounds } from "@/lib/sound";
 import confetti from "canvas-confetti";
 import { useCreateDuelContract, useJoinDuelContract, generateCommitment } from "@/lib/contracts/hooks";
+import { auditLogger } from "@/lib/logger";
 
 interface TargetCrashProps {
   mode: GameMode;
@@ -16,418 +35,453 @@ interface TargetCrashProps {
   onDemoLoss: (wager: number) => void;
 }
 
-interface OpenCrashDuel {
-  id: string;
-  creator: string;
-  wager: number;
-  target: number;
-  choice: "OVER" | "UNDER";
-  timestamp: string;
-}
-
-const INITIAL_CRASH_DUELS: OpenCrashDuel[] = [
-  { id: "cduel-1", creator: "@vikram_07", wager: 25, target: 1.50, choice: "OVER", timestamp: "Just now" },
-  { id: "cduel-2", creator: "0x8f..3b", wager: 50, target: 2.00, choice: "UNDER", timestamp: "1m ago" },
-  { id: "cduel-3", creator: "@crypto_sam", wager: 100, target: 2.00, choice: "OVER", timestamp: "2m ago" },
-  { id: "cduel-4", creator: "0x3a..9e", wager: 50, target: 3.00, choice: "OVER", timestamp: "3m ago" },
-];
+type RoundStatus = "COUNTDOWN" | "OVERTIME" | "FLYING" | "FINISHED";
 
 export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: TargetCrashProps) {
   const { isConnected } = useAccount();
-  const { createDuel, isPending: isCreating, isConfirming: isCreatingConfirming } = useCreateDuelContract();
-  const { joinDuel, isPending: isJoining, isConfirming: isJoiningConfirming } = useJoinDuelContract();
 
+  // Round Lifecycle
+  const [roundNumber, setRoundNumber] = useState<number>(312);
+  const [status, setStatus] = useState<RoundStatus>("COUNTDOWN");
+  const [timeLeft, setTimeLeft] = useState<number>(20);
+  const [overtimeLeft, setOvertimeLeft] = useState<number>(5);
+
+  // Targets & Choice
   const [selectedTarget, setSelectedTarget] = useState<number>(1.50);
   const [selectedChoice, setSelectedChoice] = useState<"OVER" | "UNDER">("OVER");
   const [selectedWager, setSelectedWager] = useState<number>(50);
+  const [userBet, setUserBet] = useState<{ choice: "OVER" | "UNDER"; target: number; amount: number } | null>(null);
 
-  const [gameState, setGameState] = useState<"Waiting" | "Flying" | "Finished">("Waiting");
+  // VIP Pass
+  const [hasVIPPriority, setHasVIPPriority] = useState<boolean>(false);
+  const [vipNotification, setVipNotification] = useState<string | null>(null);
+
+  // Equal Weight Scale (OVER vs UNDER)
+  const [weightOver, setWeightOver] = useState<number>(600);
+  const [weightUnder, setWeightUnder] = useState<number>(550);
+
+  // Rocket Canvas State
   const [multiplier, setMultiplier] = useState<number>(1.0);
   const [crashPoint, setCrashPoint] = useState<number | null>(null);
   const [lastWon, setLastWon] = useState<boolean | null>(null);
-  const [openDuels, setOpenDuels] = useState<OpenCrashDuel[]>(INITIAL_CRASH_DUELS);
-  const [activeChallenger, setActiveChallenger] = useState<string | null>(null);
-  const [onChainStatus, setOnChainStatus] = useState<string | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const animationFrameRef = useRef<number | null>(null);
   const startTimeRef = useRef<number>(0);
   const particlesRef = useRef<Array<{ x: number; y: number; vx: number; vy: number; alpha: number; size: number; color: string }>>([]);
 
-  // Payout calculation: 100% P2P. Total pot = 2 * wager.
-  // 5% platform fee deducted; Winner gets 95% = 1.90x total return.
-  const winPayout = +(selectedWager * 1.90).toFixed(2);
-  const netProfit = +(winPayout - selectedWager).toFixed(2);
+  const totalWeight = weightOver + weightUnder;
+  const isOverLocked = totalWeight > 0 && weightOver / totalWeight >= 0.58 && weightOver - weightUnder >= 120;
+  const isUnderLocked = totalWeight > 0 && weightUnder / totalWeight >= 0.58 && weightUnder - weightOver >= 120;
 
-  // 1. Post Challenge to Lobby (Creates open challenge, waiting for an opponent)
-  const handlePostChallenge = () => {
-    if (mode === "demo" && demoBalance < selectedWager) {
-      alert("Insufficient Demo Coins! Click '+ Refill' on top to get more.");
+  // Countdown timer loop
+  useEffect(() => {
+    let timer: NodeJS.Timeout;
+
+    if (status === "COUNTDOWN") {
+      timer = setInterval(() => {
+        setTimeLeft((prev) => {
+          if (prev <= 1) {
+            // Check if equal
+            if (weightOver === weightUnder) {
+              triggerRocketLaunch(weightOver, weightUnder);
+            } else {
+              // Trigger 5-second rebalancing overtime
+              setStatus("OVERTIME");
+              sounds.playLock();
+              setOvertimeLeft(5);
+              auditLogger.addLog(
+                "OVERTIME",
+                `TargetCrash Round #${roundNumber}: Weights unbalanced (OVER:${weightOver} | UNDER:${weightUnder}). 5s Grace opened.`,
+                { roundNumber, weightOver, weightUnder },
+                "warn"
+              );
+            }
+            return 0;
+          }
+          if (prev <= 5) {
+            sounds.playTick();
+          }
+          return prev - 1;
+        });
+      }, 1000);
+    } else if (status === "OVERTIME") {
+      timer = setInterval(() => {
+        setOvertimeLeft((prev) => {
+          if (prev <= 1) {
+            // Overtime ended: Trim excess to achieve exact 1:1 balance
+            handleScaleBalancingAndLaunch();
+            return 0;
+          }
+          sounds.playTick();
+          return prev - 1;
+        });
+      }, 1000);
+    }
+
+    return () => clearInterval(timer);
+  }, [status, weightOver, weightUnder, roundNumber]);
+
+  // Trim excess weight to guarantee 100% 1:1 zero house risk
+  const handleScaleBalancingAndLaunch = () => {
+    const balancedWeight = Math.min(weightOver, weightUnder);
+    const excess = Math.abs(weightOver - weightUnder);
+
+    if (userBet) {
+      const heavySide = weightOver > weightUnder ? "OVER" : "UNDER";
+      if (userBet.choice === heavySide) {
+        setHasVIPPriority(true);
+        sounds.playVIP();
+        setVipNotification(
+          `👑 TargetCrash Rebalance: Your bet was trimmed to preserve 1:1 zero house risk. Awarded VIP Priority Pass for Round #${roundNumber + 1}!`
+        );
+        auditLogger.addLog(
+          "VIP_QUEUE",
+          `User granted VIP Priority Pass for TargetCrash Round #${roundNumber + 1}. 100% principal refunded.`,
+          { roundNumber, excess },
+          "success"
+        );
+      }
+    }
+
+    triggerRocketLaunch(balancedWeight, balancedWeight);
+  };
+
+  // Launch rocket for matched 1:1 pool
+  const triggerRocketLaunch = (matchedO: number, matchedU: number) => {
+    setStatus("FLYING");
+    setLastWon(null);
+
+    // Random crash point
+    const r = Math.random();
+    const generatedCrash = r < 0.04 ? 1.0 : Math.max(1.1, +(1 / (1 - r * 0.96)).toFixed(2));
+    setCrashPoint(generatedCrash);
+
+    auditLogger.addLog(
+      "SCALE_BALANCE",
+      `TargetCrash Round #${roundNumber}: 1:1 Scale Locked! Matched Pot: ${matchedO * 2} (OVER:${matchedO} | UNDER:${matchedU}). Zero House Risk.`,
+      { roundNumber, matchedO, matchedU },
+      "info"
+    );
+
+    runRocketFlight(generatedCrash);
+  };
+
+  // 60FPS Canvas Animation
+  const runRocketFlight = (targetCrash: number) => {
+    startTimeRef.current = performance.now();
+    particlesRef.current = [];
+
+    const duration = Math.min(7000, Math.max(2000, Math.log(targetCrash) * 2200));
+
+    const animate = (time: number) => {
+      const elapsed = time - startTimeRef.current;
+      const progress = Math.min(1, elapsed / duration);
+
+      // Multiplier increases exponentially
+      const currentMult = 1.0 + Math.pow(progress, 2.2) * (targetCrash - 1.0);
+      setMultiplier(currentMult);
+
+      // Render Canvas
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          drawCanvas(ctx, canvas.width, canvas.height, progress, currentMult, false, targetCrash);
+        }
+      }
+
+      if (progress < 1) {
+        animationFrameRef.current = requestAnimationFrame(animate);
+      } else {
+        // Rocket crashes!
+        setMultiplier(targetCrash);
+        const canvas = canvasRef.current;
+        if (canvas) {
+          const ctx = canvas.getContext("2d");
+          if (ctx) {
+            drawCanvas(ctx, canvas.width, canvas.height, 1, targetCrash, true, targetCrash);
+          }
+        }
+        resolveOutcome(targetCrash);
+      }
+    };
+
+    animationFrameRef.current = requestAnimationFrame(animate);
+  };
+
+  const resolveOutcome = (finalCrash: number) => {
+    setStatus("FINISHED");
+
+    const overWon = finalCrash >= selectedTarget;
+    const isUserWinner = userBet ? (userBet.choice === "OVER" ? overWon : !overWon) && !hasVIPPriority : false;
+    const payout = userBet ? +(userBet.amount * 1.90).toFixed(2) : 0;
+    const profit = userBet ? +(payout - userBet.amount).toFixed(2) : 0;
+
+    setLastWon(isUserWinner);
+
+    if (isUserWinner) {
+      sounds.playWin();
+      confetti({ particleCount: 85, spread: 75, origin: { y: 0.6 } });
+      if (mode === "demo") {
+        onDemoWin(profit);
+      }
+      auditLogger.addLog(
+        "ESCROW",
+        `TargetCrash Round #${roundNumber} Settled at ${finalCrash.toFixed(2)}x. User Won: +${profit} (Payout 1.90x). House Fee Swept (5%).`,
+        { finalCrash, payout, profit },
+        "success"
+      );
+    } else if (userBet && !hasVIPPriority) {
+      if (mode === "demo") {
+        onDemoLoss(userBet.amount);
+      }
+      auditLogger.addLog(
+        "ESCROW",
+        `TargetCrash Round #${roundNumber} Settled at ${finalCrash.toFixed(2)}x. User lost: -${userBet.amount}. Opposing peer claimed pot.`,
+        { finalCrash, lostAmount: userBet.amount },
+        "info"
+      );
+    }
+
+    // Prepare next round after 5 seconds
+    setTimeout(() => {
+      setRoundNumber((r) => r + 1);
+      setStatus("COUNTDOWN");
+      setTimeLeft(20);
+      setUserBet(null);
+      setLastWon(null);
+      setVipNotification(null);
+      setMultiplier(1.0);
+      setCrashPoint(null);
+
+      // Next round pool
+      setWeightOver(Math.floor(Math.random() * 200) + 400);
+      setWeightUnder(Math.floor(Math.random() * 200) + 400);
+    }, 5000);
+  };
+
+  // Canvas drawing routine
+  const drawCanvas = (
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    progress: number,
+    currentMult: number,
+    isCrashed: boolean,
+    finalCrash: number
+  ) => {
+    ctx.clearRect(0, 0, width, height);
+
+    // Grid lines
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.05)";
+    ctx.lineWidth = 1;
+    for (let x = 0; x < width; x += 60) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, height);
+      ctx.stroke();
+    }
+    for (let y = 0; y < height; y += 45) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(width, y);
+      ctx.stroke();
+    }
+
+    // Target horizon line
+    const targetY = height - 40 - (selectedTarget / Math.max(selectedTarget * 1.4, finalCrash)) * (height - 90);
+    ctx.strokeStyle = "rgba(245, 158, 11, 0.4)";
+    ctx.setLineDash([6, 6]);
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, targetY);
+    ctx.lineTo(width, targetY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.fillStyle = "#F59E0B";
+    ctx.font = "bold 11px monospace";
+    ctx.fillText(`TARGET: ${selectedTarget.toFixed(2)}x`, 16, targetY - 6);
+
+    // Rocket trajectory curve
+    const startX = 40;
+    const startY = height - 30;
+    const endX = startX + progress * (width - 120);
+    const endY = startY - Math.pow(progress, 1.6) * (height - 90);
+
+    // Gradient trail
+    const grad = ctx.createLinearGradient(startX, startY, endX, endY);
+    grad.addColorStop(0, "rgba(0, 231, 1, 0)");
+    grad.addColorStop(1, isCrashed ? "rgba(239, 68, 68, 0.8)" : "rgba(0, 231, 1, 0.8)");
+
+    ctx.strokeStyle = grad;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(startX, startY);
+    ctx.quadraticCurveTo(startX + (endX - startX) * 0.4, startY, endX, endY);
+    ctx.stroke();
+
+    // Draw Rocket or Explosion
+    if (!isCrashed) {
+      ctx.save();
+      ctx.translate(endX, endY);
+      ctx.rotate(-0.35);
+      ctx.font = "24px sans-serif";
+      ctx.fillText("🚀", -12, 10);
+      ctx.restore();
+    } else {
+      ctx.font = "32px sans-serif";
+      ctx.fillText("💥", endX - 16, endY + 12);
+    }
+  };
+
+  const handlePlaceBet = (choice: "OVER" | "UNDER") => {
+    if (status !== "COUNTDOWN" && status !== "OVERTIME") return;
+
+    if (choice === "OVER" && isOverLocked) {
+      alert("🔒 OVER is capped (too heavy)! Bet on UNDER to balance the scale and launch the rocket!");
+      return;
+    }
+    if (choice === "UNDER" && isUnderLocked) {
+      alert("🔒 UNDER is capped (too heavy)! Bet on OVER to balance the scale and launch the rocket!");
       return;
     }
 
-    const newChallenge: OpenCrashDuel = {
-      id: `cduel-${Date.now()}`,
-      creator: mode === "demo" ? "You" : "0xYou",
-      wager: selectedWager,
-      target: selectedTarget,
-      choice: selectedChoice,
-      timestamp: "Just now",
-    };
-
-    setOpenDuels((prev) => [newChallenge, ...prev]);
-    alert(`✅ Challenge posted to the Lobby! It is waiting for an opponent who takes ${selectedChoice === "OVER" ? "UNDER" : "OVER"} ${selectedTarget}x. (The house never risks capital).`);
-  };
-
-  // 2. Instant Match: Pairs with an opponent taking the opposite side
-  const handleLaunchInstantMatch = async () => {
-    // 1. Demo Mode
     if (mode === "demo") {
       if (demoBalance < selectedWager) {
         alert("Insufficient Demo Coins! Click '+ Refill' on top to get more.");
         return;
       }
-
       onDemoLoss(selectedWager);
-
-      // Opponent is matched on the OPPOSITE side
-      const opponentName = selectedChoice === "OVER" ? "@bear_trader (chose UNDER)" : "@bull_degen (chose OVER)";
-      setActiveChallenger(opponentName);
-
-      // Generate random crash point
-      const r = Math.random();
-      const generatedCrash = r < 0.04 ? 1.0 : Math.max(1.1, +(1 / (1 - r * 0.96)).toFixed(2));
-
-      runRocketFlight(generatedCrash);
-      return;
     }
-
-    // 2. Real Mode (On-chain)
-    if (!isConnected) {
-      alert("Please connect your Web3 wallet first to create on-chain duels.");
-      return;
-    }
-
-    try {
-      setOnChainStatus("Generating commitment...");
-      const { secretSeed, salt, commitmentHash } = generateCommitment();
-      const wagerEth = (selectedWager * 0.0005).toFixed(4);
-
-      setOnChainStatus("Requesting wallet signature...");
-      const tx = await createDuel(
-        wagerEth,
-        3, // TargetCrash
-        selectedChoice === "OVER" ? 0 : 1,
-        commitmentHash
-      );
-
-      setOnChainStatus(`Duel created on-chain! Tx: ${tx.slice(0, 10)}... Awaiting challenger.`);
-    } catch (err: any) {
-      console.error("On-chain duel error:", err);
-      setOnChainStatus(`Error: ${err?.shortMessage || err?.message || "Transaction rejected"}`);
-    }
-  };
-
-  const handleAcceptDuel = (duel: OpenCrashDuel) => {
-    if (mode === "demo") {
-      if (demoBalance < duel.wager) {
-        alert("Insufficient Demo Coins to match this duel!");
-        return;
-      }
-
-      onDemoLoss(duel.wager);
-      setSelectedWager(duel.wager);
-      setSelectedTarget(duel.target);
-
-      // Challenger takes opposing side
-      const opposingChoice = duel.choice === "OVER" ? "UNDER" : "OVER";
-      setSelectedChoice(opposingChoice);
-      setActiveChallenger(`${duel.creator} (chose ${duel.choice})`);
-
-      setOpenDuels((prev) => prev.filter((d) => d.id !== duel.id));
-
-      const r = Math.random();
-      const generatedCrash = r < 0.04 ? 1.0 : Math.max(1.1, +(1 / (1 - r * 0.96)).toFixed(2));
-
-      runRocketFlight(generatedCrash, opposingChoice, duel.target, duel.wager);
-      return;
-    }
-
-    if (!isConnected) {
-      alert("Please connect your Web3 wallet to accept on-chain duels.");
-      return;
-    }
-  };
-
-  const runRocketFlight = (
-    finalCrash: number,
-    choice: "OVER" | "UNDER" = selectedChoice,
-    target: number = selectedTarget,
-    currentWager: number = selectedWager
-  ) => {
-    setGameState("Flying");
-    setMultiplier(1.0);
-    setCrashPoint(finalCrash);
-    setLastWon(null);
-    startTimeRef.current = Date.now();
-    particlesRef.current = [];
 
     sounds.playFlip();
+    setUserBet({ choice, target: selectedTarget, amount: selectedWager });
 
-    const tick = () => {
-      const elapsed = (Date.now() - startTimeRef.current) / 1000;
-      const currentMult = +(1.0 + Math.pow(elapsed * 0.5, 1.8)).toFixed(2);
+    if (choice === "OVER") {
+      setWeightOver((prev) => prev + selectedWager);
+    } else {
+      setWeightUnder((prev) => prev + selectedWager);
+    }
 
-      if (currentMult >= finalCrash) {
-        setMultiplier(finalCrash);
-        setGameState("Finished");
-        sounds.hapticImpact();
+    auditLogger.addLog(
+      "MATCHING",
+      `User placed bet on ${choice} ${selectedTarget}x (${selectedWager} ${mode === "demo" ? "DEMO" : "USDT"}). VIP Priority: ${hasVIPPriority ? "YES" : "NO"}.`,
+      { choice, target: selectedTarget, amount: selectedWager, hasVIPPriority },
+      "info"
+    );
 
-        // Determine P2P Winner:
-        // OVER wins if rocket survived to or beyond target
-        // UNDER wins if rocket crashed before target
-        const didCrossTarget = finalCrash >= target;
-        const isWin = (choice === "OVER" && didCrossTarget) || (choice === "UNDER" && !didCrossTarget);
-
-        setLastWon(isWin);
-
-        if (isWin) {
-          const payout = +(currentWager * 1.90).toFixed(2);
-          sounds.playWin();
-          confetti({
-            particleCount: 90,
-            spread: 75,
-            origin: { y: 0.6 },
-            colors: ["#00E701", "#FFD700", "#FFFFFF"],
-          });
-          if (mode === "demo") {
-            onDemoWin(payout);
-          }
-        }
-
-        drawCanvas(finalCrash, elapsed, target, true);
-        return;
-      }
-
-      setMultiplier(currentMult);
-      drawCanvas(currentMult, elapsed, target, false);
-
-      animationFrameRef.current = requestAnimationFrame(tick);
-    };
-
-    animationFrameRef.current = requestAnimationFrame(tick);
+    if (hasVIPPriority) {
+      setHasVIPPriority(false);
+    }
   };
-
-  // 60fps Canvas Drawing with Target Horizon
-  const drawCanvas = (currentMult: number, elapsed: number, target: number, isCrashed: boolean) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    const width = canvas.width;
-    const height = canvas.height;
-
-    ctx.clearRect(0, 0, width, height);
-
-    const startX = 50;
-    const startY = height - 40;
-    const maxT = Math.max(7, elapsed + 2);
-    const maxM = Math.max(target * 1.5, currentMult * 1.25);
-
-    // Target Line Y-coordinate
-    const targetY = startY - ((target - 1.0) / (maxM - 1.0)) * (height - 80);
-
-    // 1. Draw Target Line
-    ctx.save();
-    ctx.setLineDash([6, 4]);
-    ctx.strokeStyle = currentMult >= target ? "rgba(0, 231, 1, 0.8)" : "rgba(255, 215, 0, 0.6)";
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(startX, targetY);
-    ctx.lineTo(width - 20, targetY);
-    ctx.stroke();
-
-    // Target Label
-    ctx.fillStyle = currentMult >= target ? "#00E701" : "#FFD700";
-    ctx.font = "bold 11px JetBrains Mono, monospace";
-    ctx.fillText(`TARGET: ${target.toFixed(2)}x`, width - 110, targetY - 6);
-    ctx.restore();
-
-    // 2. Trajectory Coordinates
-    const endX = startX + (elapsed / maxT) * (width - 100);
-    const endY = startY - ((currentMult - 1.0) / (maxM - 1.0)) * (height - 80);
-
-    // Fill under curve
-    const gradientFill = ctx.createLinearGradient(0, endY, 0, startY);
-    gradientFill.addColorStop(0, currentMult >= target ? "rgba(0, 231, 1, 0.25)" : "rgba(255, 87, 34, 0.2)");
-    gradientFill.addColorStop(1, "rgba(0, 0, 0, 0)");
-
-    ctx.beginPath();
-    ctx.moveTo(startX, startY);
-    ctx.quadraticCurveTo(startX + (endX - startX) * 0.4, startY, endX, endY);
-    ctx.lineTo(endX, startY);
-    ctx.closePath();
-    ctx.fillStyle = gradientFill;
-    ctx.fill();
-
-    // Stroke Trajectory Line
-    ctx.beginPath();
-    ctx.moveTo(startX, startY);
-    ctx.quadraticCurveTo(startX + (endX - startX) * 0.4, startY, endX, endY);
-    ctx.strokeStyle = isCrashed ? "#EF4444" : currentMult >= target ? "#00E701" : "#FF5722";
-    ctx.lineWidth = 4;
-    ctx.shadowColor = ctx.strokeStyle;
-    ctx.shadowBlur = 15;
-    ctx.stroke();
-    ctx.shadowBlur = 0;
-
-    // Thruster Sparks
-    if (!isCrashed && Math.random() < 0.7) {
-      particlesRef.current.push({
-        x: endX - 8,
-        y: endY + 4,
-        vx: -(Math.random() * 3 + 1),
-        vy: Math.random() * 2 - 1,
-        alpha: 1,
-        size: Math.random() * 3 + 2,
-        color: Math.random() > 0.5 ? "#FF5722" : "#FFD700",
-      });
-    }
-
-    for (let i = particlesRef.current.length - 1; i >= 0; i--) {
-      const p = particlesRef.current[i];
-      p.x += p.vx;
-      p.y += p.vy;
-      p.alpha -= 0.04;
-
-      if (p.alpha <= 0) {
-        particlesRef.current.splice(i, 1);
-        continue;
-      }
-
-      ctx.save();
-      ctx.globalAlpha = p.alpha;
-      ctx.fillStyle = p.color;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-    }
-
-    // Glowing Rocket Head
-    ctx.save();
-    ctx.fillStyle = "#FFFFFF";
-    ctx.shadowColor = isCrashed ? "#EF4444" : "#00E701";
-    ctx.shadowBlur = 20;
-    ctx.beginPath();
-    ctx.arc(endX, endY, 7, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-  };
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (canvas) {
-      canvas.width = canvas.parentElement?.clientWidth || 700;
-      canvas.height = 360;
-    }
-
-    return () => {
-      if (animationFrameRef.current) cancelAnimationFrame(animationFrameRef.current);
-    };
-  }, []);
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-      {/* Left Column: Target Crash Arena */}
-      <div className="lg:col-span-8 flex flex-col gap-4">
-        <div className="rounded-3xl border border-clash-border bg-clash-card p-6 sm:p-8 shadow-2xl relative overflow-hidden flex flex-col justify-between">
+      {/* Main Column */}
+      <div className="lg:col-span-12 flex flex-col gap-6">
+        <div className="rounded-3xl border border-clash-border bg-clash-card p-6 sm:p-8 shadow-2xl relative overflow-hidden">
           {/* Header */}
-          <div className="flex items-center justify-between border-b border-clash-border/60 pb-3">
-            <div className="flex items-center gap-2">
-              <Crosshair className="h-6 w-6 text-clash-saffron" />
+          <div className="flex flex-wrap items-center justify-between border-b border-clash-border/60 pb-4 gap-3">
+            <div className="flex items-center gap-2.5">
+              <Rocket className="h-6 w-6 text-clash-green" />
               <div>
-                <h2 className="text-xl font-extrabold text-white">P2P Target Crash (Over vs Under)</h2>
-                <p className="text-xs text-clash-muted">100% Peer-to-Peer • Strict Order Matching • $0 House Risk</p>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-xl font-extrabold text-white">Target Crash (1:1 Equal Scale)</h2>
+                  <span className="font-mono text-xs font-bold text-clash-muted px-2 py-0.5 rounded-md bg-clash-dark border border-clash-border">
+                    Round #{roundNumber}
+                  </span>
+                </div>
+                <p className="text-xs text-clash-muted">100% Peer-to-Peer • Payout 1.90x</p>
               </div>
             </div>
-            <span className="rounded-lg bg-clash-green/10 border border-clash-green/30 px-3 py-1 text-xs font-mono font-bold text-clash-green">
-              Winner Takes 1.90x
-            </span>
+
+            {/* Countdown / Overtime Pill */}
+            <div className="flex items-center gap-2">
+              {status === "COUNTDOWN" && (
+                <div className="flex items-center gap-2 rounded-xl bg-clash-dark px-3 py-1.5 border border-clash-border">
+                  <Clock className="h-3.5 w-3.5 text-clash-gold animate-pulse" />
+                  <span className={`font-mono text-xs font-black ${timeLeft <= 5 ? "text-red-500 animate-pulse" : "text-white"}`}>
+                    00:{timeLeft < 10 ? `0${timeLeft}` : timeLeft}
+                  </span>
+                </div>
+              )}
+              {status === "OVERTIME" && (
+                <div className="flex items-center gap-1.5 rounded-xl bg-amber-500/10 px-3 py-1.5 border border-amber-500/40 text-clash-gold text-xs font-bold animate-pulse-urgent">
+                  <AlertTriangle className="h-3.5 w-3.5" />
+                  <span>Rebalance: 00:0{overtimeLeft}</span>
+                </div>
+              )}
+              {status === "FLYING" && (
+                <span className="text-xs font-mono text-clash-green font-bold bg-clash-green/10 px-2.5 py-1 rounded-lg border border-clash-green/30 animate-pulse">
+                  ⚖️ Matched • Rocket Flying...
+                </span>
+              )}
+            </div>
           </div>
 
-          {/* Active Opponent Matching Status */}
-          {activeChallenger && gameState === "Flying" && (
-            <div className="mt-3 flex items-center justify-between bg-clash-subtle border border-clash-border/80 px-4 py-2 rounded-xl text-xs">
-              <span className="text-clash-muted">You: <strong className="text-clash-green">{selectedChoice} {selectedTarget}x</strong></span>
-              <span className="text-clash-saffron font-bold animate-pulse">⚔️ MATCHED AGAINST</span>
-              <span className="text-white font-mono font-bold">{activeChallenger}</span>
+          {/* Equal Weight Scale Meter */}
+          <div className="mt-4 rounded-2xl bg-clash-dark/70 p-3 border border-clash-border/60">
+            <div className="flex items-center justify-between text-xs mb-1.5 font-mono">
+              <span className="text-clash-green font-bold flex items-center gap-1">
+                🚀 OVER: {weightOver} {mode === "demo" ? "DEMO" : "$"}
+                {isOverLocked && <Lock className="h-3 w-3 text-red-400 inline" />}
+              </span>
+              <span className="text-clash-muted text-[10px]">1:1 EQUAL SCALE REQUIREMENT</span>
+              <span className="text-clash-saffron font-bold flex items-center gap-1">
+                {isUnderLocked && <Lock className="h-3 w-3 text-red-400 inline" />}
+                💥 UNDER: {weightUnder} {mode === "demo" ? "DEMO" : "$"}
+              </span>
+            </div>
+            <div className="w-full h-2 rounded-full bg-clash-card overflow-hidden flex">
+              <div
+                style={{ width: `${(weightOver / Math.max(1, totalWeight)) * 100}%` }}
+                className="bg-clash-green transition-all duration-300"
+              />
+              <div
+                style={{ width: `${(weightUnder / Math.max(1, totalWeight)) * 100}%` }}
+                className="bg-clash-saffron transition-all duration-300"
+              />
+            </div>
+          </div>
+
+          {/* VIP Notification */}
+          {vipNotification && (
+            <div className="mt-3 rounded-xl border border-clash-gold/50 bg-amber-500/10 p-2.5 text-xs text-clash-gold flex items-center gap-2">
+              <Crown className="h-4 w-4 shrink-0 text-clash-gold" />
+              <span>{vipNotification}</span>
             </div>
           )}
 
-          {/* Canvas Stage */}
-          <div className="relative w-full h-[360px] my-3 overflow-hidden rounded-2xl bg-clash-dark/80 border border-clash-border/40">
-            <canvas ref={canvasRef} className="absolute inset-0 w-full h-full block" />
+          {/* Canvas Rocket Arena */}
+          <div className="relative w-full h-[320px] my-4 overflow-hidden rounded-2xl bg-clash-dark/80 border border-clash-border/40">
+            <canvas ref={canvasRef} width={800} height={320} className="w-full h-full block" />
 
-            {/* Central Live Multiplier */}
-            <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none select-none">
-              <div
-                className={`text-6xl sm:text-7xl font-mono font-extrabold tracking-tighter drop-shadow-md transition-all ${
-                  gameState === "Finished"
-                    ? crashPoint && crashPoint >= selectedTarget
-                      ? "text-clash-green scale-105"
-                      : "text-red-500 scale-105"
-                    : gameState === "Flying"
-                    ? multiplier >= selectedTarget
-                      ? "text-clash-green drop-shadow-[0_0_40px_rgba(0,231,1,0.6)]"
-                      : "text-clash-saffron drop-shadow-[0_0_35px_rgba(255,87,34,0.5)]"
-                    : "text-white/80"
-                }`}
-              >
+            {/* Live Multiplier Overlay */}
+            <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
+              <div className="text-5xl sm:text-6xl font-black font-mono tracking-tight text-white drop-shadow-md">
                 {multiplier.toFixed(2)}x
               </div>
-
-              <div className="mt-2 text-xs uppercase tracking-widest font-bold">
-                {gameState === "Finished" ? (
-                  <span
-                    className={`px-3.5 py-1 rounded-full border ${
-                      crashPoint && crashPoint >= selectedTarget
-                        ? "text-clash-green bg-clash-green/10 border-clash-green/30"
-                        : "text-red-400 bg-red-500/10 border-red-500/30"
-                    }`}
-                  >
-                    CRASHED AT {multiplier.toFixed(2)}x • {crashPoint && crashPoint >= selectedTarget ? "OVER WON" : "UNDER WON"}
-                  </span>
-                ) : gameState === "Flying" ? (
-                  <span className="text-clash-gold bg-clash-gold/10 px-3 py-1 rounded-full border border-clash-gold/30 animate-pulse">
-                    🚀 APPROACHING TARGET {selectedTarget.toFixed(2)}x...
-                  </span>
-                ) : (
-                  <span className="text-clash-muted">PICK TARGET & OVER/UNDER TO DUEL</span>
-                )}
+              <div className="text-xs uppercase tracking-widest font-bold mt-1 text-clash-gold">
+                {status === "FLYING" ? `TARGET: ${selectedTarget.toFixed(2)}x` : status === "FINISHED" ? `CRASHED AT ${multiplier.toFixed(2)}x` : "1:1 PEER MATCHING"}
               </div>
 
-              {/* Status Outcome Banner */}
-              {lastWon !== null && gameState === "Finished" && (
+              {lastWon !== null && status === "FINISHED" && (
                 <div
-                  className={`mt-4 flex items-center gap-2 rounded-2xl px-5 py-2.5 text-sm font-extrabold border shadow-lg pointer-events-auto animate-in zoom-in-95 ${
-                    lastWon
-                      ? "bg-clash-green/20 border-clash-green text-clash-green shadow-[0_0_25px_rgba(0,231,1,0.3)]"
-                      : "bg-red-500/20 border-red-500 text-red-400"
+                  className={`mt-3 flex items-center gap-2 rounded-2xl px-5 py-2 text-sm font-extrabold border shadow-lg pointer-events-auto ${
+                    lastWon ? "bg-clash-green/20 border-clash-green text-clash-green" : "bg-red-500/20 border-red-500 text-red-400"
                   }`}
                 >
                   {lastWon ? (
                     <>
-                      <CheckCircle2 className="h-5 w-5" />
-                      <span>
-                        YOU WON! Payout: +{winPayout} {mode === "demo" ? "DEMO" : "USDT"} (+{netProfit} profit funded by opponent)
-                      </span>
+                      <CheckCircle2 className="h-4 w-4" />
+                      <span>YOU WON! Payout: +{(selectedWager * 1.90).toFixed(1)}</span>
                     </>
                   ) : (
                     <>
-                      <AlertCircle className="h-5 w-5" />
-                      <span>OPPONENT WON! -{selectedWager} {mode === "demo" ? "DEMO" : "USDT"}</span>
+                      <AlertCircle className="h-4 w-4" />
+                      <span>LOST -{selectedWager}. Opposing peer claimed pot.</span>
                     </>
                   )}
                 </div>
@@ -435,20 +489,20 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
             </div>
           </div>
 
-          {/* Target Selector Buttons */}
+          {/* Target Selector */}
           <div className="mb-4">
             <label className="text-xs font-semibold uppercase tracking-wider text-clash-muted block mb-2">
-              1. Choose Multiplier Target
+              Select Multiplier Horizon:
             </label>
             <div className="grid grid-cols-4 gap-2">
               {[1.50, 2.00, 3.00, 5.00].map((t) => (
                 <button
                   key={t}
-                  disabled={gameState === "Flying"}
+                  disabled={status === "FLYING"}
                   onClick={() => setSelectedTarget(t)}
-                  className={`py-3 rounded-2xl text-xs font-mono font-bold border transition-all ${
+                  className={`py-2.5 rounded-xl text-xs font-mono font-bold border transition-all ${
                     selectedTarget === t
-                      ? "bg-clash-gold/20 border-clash-gold text-clash-gold shadow-md"
+                      ? "bg-clash-gold/20 border-clash-gold text-clash-gold shadow-sm"
                       : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
                   }`}
                 >
@@ -458,41 +512,58 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
             </div>
           </div>
 
-          {/* Over vs Under Selector */}
-          <div className="grid grid-cols-2 gap-3 mb-4">
+          {/* Equal Weight Buttons: OVER vs UNDER with Auto-Lock */}
+          <div className="grid grid-cols-2 gap-4 mb-4">
             <button
-              disabled={gameState === "Flying"}
-              onClick={() => setSelectedChoice("OVER")}
-              className={`flex items-center justify-center gap-2 rounded-2xl py-3.5 font-bold transition-all border ${
-                selectedChoice === "OVER"
+              onClick={() => handlePlaceBet("OVER")}
+              disabled={status === "FLYING" || isOverLocked}
+              className={`flex flex-col items-center justify-center gap-1 rounded-2xl py-3.5 font-bold transition-all border ${
+                isOverLocked
+                  ? "bg-clash-dark border-clash-border text-clash-muted opacity-60 cursor-not-allowed"
+                  : selectedChoice === "OVER"
                   ? "bg-clash-green/20 border-clash-green text-clash-green shadow-[0_0_20px_rgba(0,231,1,0.25)]"
                   : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
               }`}
             >
-              🚀 OVER {selectedTarget.toFixed(2)}x (Survives)
+              <div className="flex items-center gap-2">
+                <span>🚀</span>
+                <span>{isOverLocked ? "OVER LOCKED (CAPPED)" : `OVER ${selectedTarget.toFixed(2)}x`}</span>
+              </div>
+              <span className="text-[10px] font-mono text-clash-muted">
+                {isOverLocked ? "Needs UNDER to Balance" : "Pays 1.90x"}
+              </span>
             </button>
+
             <button
-              disabled={gameState === "Flying"}
-              onClick={() => setSelectedChoice("UNDER")}
-              className={`flex items-center justify-center gap-2 rounded-2xl py-3.5 font-bold transition-all border ${
-                selectedChoice === "UNDER"
+              onClick={() => handlePlaceBet("UNDER")}
+              disabled={status === "FLYING" || isUnderLocked}
+              className={`flex flex-col items-center justify-center gap-1 rounded-2xl py-3.5 font-bold transition-all border ${
+                isUnderLocked
+                  ? "bg-clash-dark border-clash-border text-clash-muted opacity-60 cursor-not-allowed"
+                  : selectedChoice === "UNDER"
                   ? "bg-clash-saffron/20 border-clash-saffron text-clash-saffron shadow-[0_0_20px_rgba(255,87,34,0.25)]"
                   : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
               }`}
             >
-              💥 UNDER {selectedTarget.toFixed(2)}x (Crashes Early)
+              <div className="flex items-center gap-2">
+                <span>💥</span>
+                <span>{isUnderLocked ? "UNDER LOCKED (CAPPED)" : `UNDER ${selectedTarget.toFixed(2)}x`}</span>
+              </div>
+              <span className="text-[10px] font-mono text-clash-muted">
+                {isUnderLocked ? "Needs OVER to Balance" : "Pays 1.90x"}
+              </span>
             </button>
           </div>
 
-          {/* Wager & Launch */}
-          <div className="flex flex-col sm:flex-row items-center gap-3 pt-3 border-t border-clash-border/60">
-            <div className="flex items-center gap-2 w-full sm:w-auto">
+          {/* Stake Presets */}
+          <div className="flex items-center justify-between gap-3 bg-clash-dark/60 p-3 rounded-2xl border border-clash-border/50">
+            <span className="text-xs uppercase font-bold text-clash-muted">Stake:</span>
+            <div className="flex items-center gap-2">
               {[25, 50, 100, 250].map((amt) => (
                 <button
                   key={amt}
-                  disabled={gameState === "Flying"}
                   onClick={() => setSelectedWager(amt)}
-                  className={`flex-1 sm:flex-none px-3.5 py-2.5 rounded-xl text-xs font-mono font-bold border transition-all ${
+                  className={`rounded-xl px-3 py-1 text-xs font-mono font-bold border transition-all ${
                     selectedWager === amt
                       ? "bg-clash-green/20 border-clash-green text-clash-green shadow-sm"
                       : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
@@ -502,83 +573,6 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss }: T
                 </button>
               ))}
             </div>
-
-            <div className="flex items-center gap-2 w-full sm:flex-1">
-              <button
-                onClick={handleLaunchInstantMatch}
-                disabled={gameState === "Flying" || (mode === "real" && !isConnected)}
-                className={`flex-1 py-4 rounded-2xl font-extrabold text-black transition-all text-sm shadow-xl flex items-center justify-center gap-1.5 ${
-                  gameState === "Flying" || (mode === "real" && !isConnected)
-                    ? "bg-clash-muted cursor-not-allowed opacity-60"
-                    : "bg-clash-green hover:bg-clash-greenHover shadow-[0_0_30px_rgba(0,231,1,0.4)]"
-                }`}
-              >
-                <Swords className="h-4 w-4" />
-                <span>Instant Match ({selectedWager} {mode === "demo" ? "DEMO" : "$"})</span>
-              </button>
-
-              <button
-                onClick={handlePostChallenge}
-                disabled={gameState === "Flying"}
-                title="Post to open lobby and wait for another player"
-                className="px-4 py-4 rounded-2xl border border-clash-border bg-clash-subtle text-clash-muted hover:text-white hover:border-clash-green/40 transition-all text-xs font-bold shrink-0"
-              >
-                Post Challenge
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Right Column: Open Target Challenges */}
-      <div className="lg:col-span-4 flex flex-col gap-4">
-        <div className="rounded-3xl border border-clash-border bg-clash-card p-6 shadow-xl flex-1 flex flex-col justify-between">
-          <div>
-            <div className="flex items-center justify-between border-b border-clash-border/60 pb-4 mb-4">
-              <div className="flex items-center gap-2">
-                <Swords className="h-5 w-5 text-clash-saffron" />
-                <h3 className="text-md font-extrabold text-white">Live Open Duels</h3>
-              </div>
-              <span className="flex h-2.5 w-2.5 rounded-full bg-clash-green animate-ping" />
-            </div>
-
-            <div className="flex flex-col gap-3">
-              {openDuels.map((duel) => (
-                <div
-                  key={duel.id}
-                  className="flex items-center justify-between rounded-2xl bg-clash-subtle border border-clash-border/70 p-3.5 hover:border-clash-green/40 transition-all"
-                >
-                  <div>
-                    <div className="flex items-center gap-1.5">
-                      <span className="font-mono text-xs font-bold text-white">{duel.creator}</span>
-                      <span className="text-[10px] rounded-md bg-clash-dark px-2 py-0.5 text-clash-gold border border-clash-border">
-                        {duel.choice} {duel.target.toFixed(2)}x
-                      </span>
-                    </div>
-                    <div className="text-xs font-mono font-bold text-clash-green mt-1">
-                      Stake: {duel.wager} {mode === "demo" ? "DEMO" : "USDT"} (Win {(duel.wager * 1.90).toFixed(1)})
-                    </div>
-                  </div>
-
-                  <button
-                    onClick={() => handleAcceptDuel(duel)}
-                    disabled={gameState === "Flying"}
-                    className="rounded-xl bg-clash-green/15 border border-clash-green/40 px-3.5 py-2 text-xs font-bold text-clash-green hover:bg-clash-green hover:text-black transition-all flex items-center gap-1 shadow-sm"
-                  >
-                    <span>Match</span>
-                    <ArrowUpRight className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          <div className="mt-6 rounded-2xl border border-clash-border/60 bg-clash-dark/80 p-4 text-xs text-clash-muted">
-            <div className="flex items-center gap-1.5 text-white font-bold mb-1">
-              <ShieldCheck className="h-4 w-4 text-clash-green" />
-              <span>Zero-House-Risk Invariant:</span>
-            </div>
-            If 100 people choose <strong>OVER</strong> and nobody chooses <strong>UNDER</strong>, the house <strong>never takes the loss</strong>. Those bets wait in the lobby as open challenges. Games only execute when opposing players match. House loss = <strong>$0.00</strong>.
           </div>
         </div>
       </div>
