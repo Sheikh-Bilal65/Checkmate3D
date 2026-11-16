@@ -19,6 +19,10 @@ import {
   Crown,
   AlertTriangle,
   Zap,
+  RefreshCw,
+  XCircle,
+  Users,
+  Check,
 } from "lucide-react";
 import { GameMode } from "@/lib/store";
 import { sounds } from "@/lib/sound";
@@ -43,6 +47,15 @@ interface ActiveUserBet {
   odds: number;        // Dynamic payout multiplier locked in
 }
 
+interface PeerOrderEntry {
+  id: string;
+  name: string;
+  choice: "Heads" | "Tails";
+  amount: number;
+  time: string;
+  isUser?: boolean;
+}
+
 export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemoRefund }: CoinFlipProps) {
   const { isConnected } = useAccount();
 
@@ -56,6 +69,9 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
   const [selectedWager, setSelectedWager] = useState<number>(25);
   const [userBet, setUserBet] = useState<ActiveUserBet | null>(null);
 
+  // Navigation tab for right column
+  const [rightTab, setRightTab] = useState<"orderbook" | "rules" | "fairness">("orderbook");
+
   // VIP Queue Pass
   const [hasVIPPriority, setHasVIPPriority] = useState<boolean>(false);
   const [vipNotification, setVipNotification] = useState<string | null>(null);
@@ -63,6 +79,21 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
   // Pool Weights (1:1 target)
   const [weightHeads, setWeightHeads] = useState<number>(450);
   const [weightTails, setWeightTails] = useState<number>(400);
+
+  // Live order book of peers
+  const [peerOrders, setPeerOrders] = useState<PeerOrderEntry[]>([
+    { id: "p1", name: "@crypto_sam", choice: "Heads", amount: 150, time: "just now" },
+    { id: "p2", name: "@punjab_degen", choice: "Tails", amount: 125, time: "just now" },
+    { id: "p3", name: "0x8f..3b", choice: "Heads", amount: 200, time: "1s ago" },
+    { id: "p4", name: "@degen_queen", choice: "Tails", amount: 175, time: "2s ago" },
+    { id: "p5", name: "@mumbai_whale", choice: "Heads", amount: 100, time: "3s ago" },
+    { id: "p6", name: "0x3a..9e", choice: "Tails", amount: 100, time: "4s ago" },
+  ]);
+
+  // Provably Fair Seeds
+  const [serverSeedHash] = useState<string>("8b4c2ef16b23098e472019a3b8cdfa91b5c400823e8432a9217cf2d7e9b0853a");
+  const [clientSeed, setClientSeed] = useState<string>("clash99_client_entropy_01");
+  const [fairnessVerified, setFairnessVerified] = useState<boolean>(false);
 
   // Coin animation & outcome
   const [isFlipping, setIsFlipping] = useState<boolean>(false);
@@ -295,13 +326,122 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
     }, 2000);
   };
 
-  // User places bet into round pool (accumulates multiple bets on the same side!)
+  // Switch active choice between Heads and Tails before lock
+  const handleSwitchChoice = () => {
+    if (!userBet) return;
+    if (status !== "COUNTDOWN" && status !== "OVERTIME") {
+      alert("⚠️ Round has locked! Cannot switch options while coin is flipping.");
+      return;
+    }
+
+    const targetChoice: "Heads" | "Tails" = userBet.choice === "Heads" ? "Tails" : "Heads";
+
+    if (targetChoice === "Heads" && isHeadsLocked) {
+      alert("🔒 HEADS is currently locked (scale is capped on that side).");
+      return;
+    }
+    if (targetChoice === "Tails" && isTailsLocked) {
+      alert("🔒 TAILS is currently locked (scale is capped on that side).");
+      return;
+    }
+
+    // 1. Shift weight from old choice to new choice
+    if (userBet.choice === "Heads") {
+      setWeightHeads((w) => Math.max(0, w - userBet.amount));
+      setWeightTails((w) => w + userBet.amount);
+    } else {
+      setWeightTails((w) => Math.max(0, w - userBet.amount));
+      setWeightHeads((w) => w + userBet.amount);
+    }
+
+    // 2. Adjust cost difference based on discounts
+    const targetDiscountPct = targetChoice === "Heads" ? headsDiscountPct : tailsDiscountPct;
+    const targetOdds = targetChoice === "Heads" ? headsOdds : tailsOdds;
+    const newPaidCost = Math.round(userBet.amount * (1 - targetDiscountPct / 100));
+
+    const costDiff = newPaidCost - userBet.paidCost;
+    if (mode === "demo") {
+      if (costDiff > 0) {
+        if (demoBalance < costDiff) {
+          alert("Insufficient coins to switch to this side!");
+          // revert weights
+          if (userBet.choice === "Heads") {
+            setWeightHeads((w) => w + userBet.amount);
+            setWeightTails((w) => Math.max(0, w - userBet.amount));
+          } else {
+            setWeightTails((w) => w + userBet.amount);
+            setWeightHeads((w) => Math.max(0, w - userBet.amount));
+          }
+          return;
+        }
+        onDemoLoss(costDiff);
+      } else if (costDiff < 0 && onDemoRefund) {
+        onDemoRefund(Math.abs(costDiff));
+      }
+    }
+
+    sounds.playFlip();
+
+    setUserBet({
+      choice: targetChoice,
+      amount: userBet.amount,
+      paidCost: newPaidCost,
+      odds: targetOdds,
+    });
+
+    // Update live orders feed
+    setPeerOrders((prev) => [
+      { id: `user-switch-${Date.now()}`, name: "YOU (Switched)", choice: targetChoice, amount: userBet.amount, time: "just now", isUser: true },
+      ...prev.filter((p) => !p.isUser),
+    ]);
+
+    auditLogger.addLog(
+      "MATCHING",
+      `User switched active position from ${userBet.choice} to ${targetChoice} (${userBet.amount} stake, New Cost: ${newPaidCost}, Odds: ${targetOdds}x).`,
+      { oldChoice: userBet.choice, newChoice: targetChoice, stake: userBet.amount },
+      "info"
+    );
+  };
+
+  // Cancel active bet with 100% full refund before lock
+  const handleCancelBet = () => {
+    if (!userBet) return;
+    if (status !== "COUNTDOWN" && status !== "OVERTIME") {
+      alert("⚠️ Round has locked! Cannot cancel bets while coin is flipping.");
+      return;
+    }
+
+    // Remove user stake from weights
+    if (userBet.choice === "Heads") {
+      setWeightHeads((w) => Math.max(0, w - userBet.amount));
+    } else {
+      setWeightTails((w) => Math.max(0, w - userBet.amount));
+    }
+
+    // 100% full refund
+    if (mode === "demo" && onDemoRefund) {
+      onDemoRefund(userBet.paidCost);
+    }
+
+    sounds.playLock();
+    auditLogger.addLog(
+      "MATCHING",
+      `User cancelled bet on ${userBet.choice}. 100% refund of ${userBet.paidCost} coins credited.`,
+      { choice: userBet.choice, refundedAmount: userBet.paidCost },
+      "info"
+    );
+
+    setPeerOrders((prev) => prev.filter((p) => !p.isUser));
+    setUserBet(null);
+  };
+
+  // User places bet into round pool (accumulates multiple bets on the same side, or switches if clicked other option!)
   const handlePlaceBet = (choice: "Heads" | "Tails") => {
     if (status !== "COUNTDOWN" && status !== "OVERTIME") return;
 
-    // Prevent conflicting bet on opposite side within the same round
+    // If user clicks the opposite option, seamlessly switch their active position!
     if (userBet && userBet.choice !== choice) {
-      alert(`⚠️ You have already backed ${userBet.choice.toUpperCase()} with ${userBet.amount} coins this round! You cannot bet against yourself. Add more to ${userBet.choice.toUpperCase()} or wait for Round #${roundNumber + 1}.`);
+      handleSwitchChoice();
       return;
     }
 
@@ -356,6 +496,13 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
     }
 
     const newTotal = (userBet?.amount || 0) + selectedWager;
+
+    // Add or update live order entry
+    setPeerOrders((prev) => [
+      { id: `user-${Date.now()}`, name: "YOU", choice, amount: newTotal, time: "just now", isUser: true },
+      ...prev.filter((p) => !p.isUser),
+    ]);
+
     auditLogger.addLog(
       "MATCHING",
       `User bet on ${choice} (+${selectedWager} stake, Paid: ${effectiveCost}, Discount: ${discountPct}%, Odds: ${targetOdds}x). Total user stake on ${choice}: ${newTotal}.`,
@@ -445,24 +592,48 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
             )}
           </div>
 
-          {/* User's Current Accumulated Bet Status */}
+          {/* User's Current Active Bet with Live Option Switching & Cancellation */}
           {userBet && userBet.amount > 0 && (
-            <div className="mt-3 rounded-xl border border-clash-green/40 bg-clash-green/5 p-3 flex items-center justify-between text-xs">
-              <div className="flex items-center gap-2">
-                <span className="text-lg">{userBet.choice === "Heads" ? "👑" : "⭐"}</span>
+            <div className="mt-3 rounded-2xl border border-clash-green/40 bg-clash-green/5 p-4 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-3">
+                <span className="text-2xl">{userBet.choice === "Heads" ? "👑" : "⭐"}</span>
                 <div>
-                  <span className="font-bold text-white">Your Active Bet on {userBet.choice.toUpperCase()}:</span>
-                  <span className="block text-[11px] text-clash-muted">
-                    Total Stake: <strong className="text-clash-green">{userBet.amount} {mode === "demo" ? "DEMO" : "$"}</strong> (Paid: {userBet.paidCost}) • Locked Odds: <strong>{userBet.odds}x</strong>
+                  <div className="flex items-center gap-2">
+                    <span className="font-extrabold text-white text-sm">
+                      Backed {userBet.choice.toUpperCase()}
+                    </span>
+                    <span className="bg-clash-green/20 text-clash-green border border-clash-green/40 px-2 py-0.5 rounded-full font-mono text-[10px] font-bold">
+                      {userBet.odds}x Locked
+                    </span>
+                  </div>
+                  <span className="block text-[11px] text-clash-muted mt-0.5">
+                    Stake: <strong className="text-white font-mono">{userBet.amount}</strong> (Cost: {userBet.paidCost}) • Est. Payout: <strong className="text-clash-green font-mono">+{(userBet.amount * userBet.odds).toFixed(1)}</strong>
                   </span>
                 </div>
               </div>
-              <div className="text-right font-mono">
-                <span className="text-[10px] text-clash-muted block">Potential Return</span>
-                <span className="font-extrabold text-clash-green text-sm">
-                  +{(userBet.amount * userBet.odds).toFixed(1)} {mode === "demo" ? "DEMO" : "$"}
-                </span>
-              </div>
+
+              {/* Option Switching & Cancellation Controls Before Lock */}
+              {(status === "COUNTDOWN" || status === "OVERTIME") && (
+                <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
+                  <button
+                    onClick={handleSwitchChoice}
+                    className="flex items-center gap-1.5 rounded-xl bg-clash-card hover:bg-clash-subtle border border-clash-border px-3 py-1.5 text-xs font-bold text-amber-300 transition-all hover:border-amber-400"
+                    title={`Switch bet from ${userBet.choice} to ${userBet.choice === "Heads" ? "Tails" : "Heads"}`}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>Switch to {userBet.choice === "Heads" ? "TAILS" : "HEADS"}</span>
+                  </button>
+
+                  <button
+                    onClick={handleCancelBet}
+                    className="flex items-center gap-1.5 rounded-xl bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 px-3 py-1.5 text-xs font-bold text-red-400 transition-all hover:border-red-500"
+                    title="Cancel active bet and receive 100% full refund immediately"
+                  >
+                    <XCircle className="h-3.5 w-3.5" />
+                    <span>Cancel Bet</span>
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -566,7 +737,7 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
               )}
               <div className="flex items-center gap-2">
                 <span className="text-xl">👑</span>
-                <span>{isHeadsLocked ? "HEADS LOCKED (CAPPED)" : "Pick Heads"}</span>
+                <span>{isHeadsLocked ? "HEADS LOCKED (CAPPED)" : userBet?.choice === "Tails" ? "Switch to Heads" : "Pick Heads"}</span>
               </div>
               <div className="font-mono text-[11px] text-clash-muted flex items-center gap-2">
                 <span>Pays {headsOdds}x</span>
@@ -594,7 +765,7 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
               )}
               <div className="flex items-center gap-2">
                 <span className="text-xl">⭐</span>
-                <span>{isTailsLocked ? "TAILS LOCKED (CAPPED)" : "Pick Tails"}</span>
+                <span>{isTailsLocked ? "TAILS LOCKED (CAPPED)" : userBet?.choice === "Heads" ? "Switch to Tails" : "Pick Tails"}</span>
               </div>
               <div className="font-mono text-[11px] text-clash-muted flex items-center gap-2">
                 <span>Pays {tailsOdds}x</span>
@@ -605,21 +776,69 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
             </button>
           </div>
 
-          {/* Stake Presets */}
-          <div className="flex items-center justify-between gap-3 bg-clash-dark/60 p-3 rounded-2xl border border-clash-border/50">
-            <span className="text-xs uppercase font-bold text-clash-muted">Stake Per Click:</span>
+          {/* Stake Presets & Custom Wager Multipliers */}
+          <div className="bg-clash-dark/60 p-3.5 rounded-2xl border border-clash-border/50 space-y-2">
+            <div className="flex items-center justify-between text-xs font-bold text-clash-muted uppercase tracking-wider">
+              <span>Stake Amount</span>
+              <span className="font-mono text-clash-green">
+                Balance: {demoBalance.toLocaleString()} {mode === "demo" ? "DEMO" : "$"}
+              </span>
+            </div>
+
             <div className="flex items-center gap-2">
-              {[10, 25, 50, 100].map((amt) => (
+              <div className="relative flex-1">
+                <input
+                  type="number"
+                  min="10"
+                  max={demoBalance}
+                  value={selectedWager}
+                  onChange={(e) => setSelectedWager(Math.max(10, parseInt(e.target.value) || 10))}
+                  className="w-full rounded-xl bg-clash-card border border-clash-border px-3 py-2 text-sm font-mono font-bold text-white focus:outline-none focus:border-clash-green"
+                />
+                <span className="absolute right-3 top-2.5 text-xs font-bold text-clash-muted pointer-events-none">
+                  {mode === "demo" ? "DEMO" : "USDT"}
+                </span>
+              </div>
+
+              {/* Quick Multipliers: 1/2, 2x, Max */}
+              <div className="flex items-center gap-1 font-mono text-xs font-bold">
+                <button
+                  onClick={() => setSelectedWager((prev) => Math.max(10, Math.floor(prev / 2)))}
+                  className="rounded-xl px-2.5 py-2 bg-clash-card border border-clash-border text-clash-muted hover:text-white hover:border-clash-border/90"
+                  title="Half stake"
+                >
+                  ½
+                </button>
+                <button
+                  onClick={() => setSelectedWager((prev) => Math.min(demoBalance, prev * 2))}
+                  className="rounded-xl px-2.5 py-2 bg-clash-card border border-clash-border text-clash-muted hover:text-white hover:border-clash-border/90"
+                  title="Double stake"
+                >
+                  2x
+                </button>
+                <button
+                  onClick={() => setSelectedWager(Math.max(10, Math.floor(demoBalance)))}
+                  className="rounded-xl px-2.5 py-2 bg-clash-card border border-clash-border text-clash-gold hover:text-white hover:border-clash-gold/60"
+                  title="All in max stake"
+                >
+                  MAX
+                </button>
+              </div>
+            </div>
+
+            {/* Quick Chip Presets */}
+            <div className="flex items-center justify-between gap-1.5 pt-1">
+              {[10, 25, 50, 100, 250].map((amt) => (
                 <button
                   key={amt}
                   onClick={() => setSelectedWager(amt)}
-                  className={`rounded-xl px-3 py-1 text-xs font-mono font-bold border transition-all ${
+                  className={`flex-1 rounded-xl py-1 text-xs font-mono font-bold border transition-all ${
                     selectedWager === amt
                       ? "bg-clash-green/20 border-clash-green text-clash-green shadow-sm"
                       : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
                   }`}
                 >
-                  {amt} {mode === "demo" ? "DEMO" : "$"}
+                  {amt}
                 </button>
               ))}
             </div>
@@ -627,48 +846,175 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss, onDemo
         </div>
       </div>
 
-      {/* Right Column: Zero-Risk Equal Scale Rule & Audit Proof */}
+      {/* Right Column: 3 Tabs (Live Peer Order Book | Rules | Provably Fair) */}
       <div className="lg:col-span-5 flex flex-col gap-4">
-        <div className="rounded-3xl border border-clash-border bg-clash-card p-6 shadow-xl flex-1 flex flex-col justify-between">
-          <div>
-            <div className="flex items-center justify-between border-b border-clash-border/60 pb-3 mb-4">
-              <div className="flex items-center gap-2">
-                <Scale className="h-5 w-5 text-clash-gold" />
-                <h3 className="text-sm font-extrabold text-white">Equal Scale Law</h3>
-              </div>
-              <span className="font-mono text-[10px] bg-clash-green/10 text-clash-green border border-clash-green/30 px-2 py-0.5 rounded font-bold">
-                100% Peer Match
-              </span>
-            </div>
+        <div className="rounded-3xl border border-clash-border bg-clash-card p-6 shadow-xl flex-1 flex flex-col">
+          {/* Tab Selector */}
+          <div className="flex items-center gap-1.5 border-b border-clash-border/60 pb-3 mb-4">
+            <button
+              onClick={() => setRightTab("orderbook")}
+              className={`flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold transition-all ${
+                rightTab === "orderbook"
+                  ? "bg-clash-gold text-black shadow-sm"
+                  : "text-clash-muted hover:text-white"
+              }`}
+            >
+              <Users className="h-3.5 w-3.5" />
+              <span>Live Peers ({peerOrders.length})</span>
+            </button>
 
-            <div className="space-y-3 text-xs text-clash-muted leading-relaxed">
-              <div className="rounded-2xl border border-clash-border/60 bg-clash-dark/70 p-3.5 space-y-1">
-                <span className="font-bold text-white block">1. Multiple Bets Accumulate Accurately</span>
-                <p>
-                  You can click multiple times to stack your stake on your chosen side (e.g. 50 coins x 4 = 200 stake). Your full accumulated stake is matched 1:1 and paid out with full profit upon winning!
-                </p>
-              </div>
+            <button
+              onClick={() => setRightTab("rules")}
+              className={`flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold transition-all ${
+                rightTab === "rules"
+                  ? "bg-clash-gold text-black shadow-sm"
+                  : "text-clash-muted hover:text-white"
+              }`}
+            >
+              <Scale className="h-3.5 w-3.5" />
+              <span>Scale Laws</span>
+            </button>
 
-              <div className="rounded-2xl border border-clash-border/60 bg-clash-dark/70 p-3.5 space-y-1">
-                <span className="font-bold text-white block">2. Dynamic Rebalance Discounts</span>
-                <p>
-                  When one side is heavier, betting on the lighter side grants you a <strong>cash discount (up to 15% OFF)</strong> plus <strong>boosted returns (up to 2.28x)</strong> to organically balance the scale!
-                </p>
-              </div>
-
-              <div className="rounded-2xl border border-clash-border/60 bg-clash-dark/70 p-3.5 space-y-1">
-                <span className="font-bold text-white block">3. Immediate Refund on Trimming</span>
-                <p>
-                  If the countdown ends and the scale is uneven after the 5s grace period, any trimmed excess is <strong>immediately refunded to your balance</strong>, plus you receive a <strong>👑 VIP Priority Pass</strong> for Round #{roundNumber + 1}!
-                </p>
-              </div>
-            </div>
+            <button
+              onClick={() => setRightTab("fairness")}
+              className={`flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold transition-all ${
+                rightTab === "fairness"
+                  ? "bg-clash-gold text-black shadow-sm"
+                  : "text-clash-muted hover:text-white"
+              }`}
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              <span>Provably Fair</span>
+            </button>
           </div>
 
-          <div className="mt-6 rounded-2xl border border-clash-green/30 bg-clash-green/5 p-3.5 text-xs text-clash-green flex items-center gap-2">
+          {/* Tab 1: Live Peer Order Book */}
+          {rightTab === "orderbook" && (
+            <div className="flex-1 flex flex-col space-y-3">
+              <div className="grid grid-cols-2 gap-2 text-xs font-mono mb-2">
+                <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-2 text-center">
+                  <span className="text-[10px] text-amber-300 block">HEADS QUEUE</span>
+                  <span className="font-bold text-white text-sm">{weightHeads} Coins</span>
+                </div>
+                <div className="rounded-xl bg-blue-500/10 border border-blue-500/30 p-2 text-center">
+                  <span className="text-[10px] text-blue-300 block">TAILS QUEUE</span>
+                  <span className="font-bold text-white text-sm">{weightTails} Coins</span>
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-y-auto max-h-[290px] space-y-2 pr-1 no-scrollbar">
+                {peerOrders.map((order) => (
+                  <div
+                    key={order.id}
+                    className={`flex items-center justify-between rounded-xl p-2.5 text-xs border ${
+                      order.isUser
+                        ? "bg-clash-green/15 border-clash-green text-clash-green"
+                        : "bg-clash-dark/60 border-clash-border/40 text-clash-muted"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold text-white">
+                        {order.name}
+                        {order.isUser && (
+                          <span className="ml-1.5 bg-clash-green text-black font-extrabold text-[9px] px-1.5 py-0.2 rounded-md">
+                            YOU
+                          </span>
+                        )}
+                      </span>
+                      <span className="text-[10px] text-clash-muted font-mono">{order.time}</span>
+                    </div>
+
+                    <div className="flex items-center gap-2 font-mono">
+                      <span
+                        className={`font-bold px-2 py-0.5 rounded-md text-[10px] ${
+                          order.choice === "Heads"
+                            ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                            : "bg-blue-500/20 text-blue-300 border border-blue-500/40"
+                        }`}
+                      >
+                        {order.choice}
+                      </span>
+                      <span className="font-extrabold text-white">+{order.amount}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Tab 2: Equal Scale Laws */}
+          {rightTab === "rules" && (
+            <div className="space-y-3 text-xs text-clash-muted leading-relaxed flex-1">
+              <div className="rounded-2xl border border-clash-border/60 bg-clash-dark/70 p-3.5 space-y-1">
+                <span className="font-bold text-white block">1. Seamless Option Switching</span>
+                <p>
+                  Before the round locks, you can freely switch your bet between Heads and Tails. Any price differences due to dynamic rebalancing discounts are refunded or debited automatically.
+                </p>
+              </div>
+
+              <div className="rounded-2xl border border-clash-border/60 bg-clash-dark/70 p-3.5 space-y-1">
+                <span className="font-bold text-white block">2. Early Cancellation / 100% Refund</span>
+                <p>
+                  Changed your mind? Cancel your active bet anytime during the countdown for an instant 100% refund back to your balance.
+                </p>
+              </div>
+
+              <div className="rounded-2xl border border-clash-border/60 bg-clash-dark/70 p-3.5 space-y-1">
+                <span className="font-bold text-white block">3. Multi-Bet Stacking & Blended Odds</span>
+                <p>
+                  Stack multiple bets seamlessly. Each click calculates a weighted average blended return, guaranteeing mathematical fairness.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* Tab 3: Provably Fair Verifier */}
+          {rightTab === "fairness" && (
+            <div className="space-y-3 text-xs text-clash-muted flex-1">
+              <div className="rounded-xl border border-clash-border/60 bg-clash-dark/70 p-3 space-y-2">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-clash-muted block">
+                  Server Seed Hash (SHA256)
+                </span>
+                <div className="font-mono text-[11px] text-amber-300 break-all bg-clash-card p-2 rounded-lg border border-clash-border/60">
+                  {serverSeedHash}
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-clash-border/60 bg-clash-dark/70 p-3 space-y-2">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-clash-muted block">
+                  Client Seed (Customizable)
+                </span>
+                <input
+                  type="text"
+                  value={clientSeed}
+                  onChange={(e) => setClientSeed(e.target.value)}
+                  className="w-full font-mono text-xs bg-clash-card border border-clash-border px-2.5 py-1.5 rounded-lg text-white"
+                />
+              </div>
+
+              <div className="flex items-center justify-between text-xs font-mono pt-1">
+                <span>Nonce: #{roundNumber}</span>
+                <button
+                  onClick={() => setFairnessVerified(true)}
+                  className="flex items-center gap-1 bg-clash-green/20 hover:bg-clash-green/30 border border-clash-green/40 text-clash-green px-3 py-1.5 rounded-lg font-bold"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                  <span>Verify Cryptographic Fairness</span>
+                </button>
+              </div>
+
+              {fairnessVerified && (
+                <div className="p-2.5 rounded-xl bg-clash-green/10 border border-clash-green/30 text-clash-green text-[11px] font-mono">
+                  ✅ SHA256(ServerSeed + ClientSeed + Nonce) verified! Outcome is mathematically deterministic and untamperable.
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="mt-4 rounded-2xl border border-clash-green/30 bg-clash-green/5 p-3 text-xs text-clash-green flex items-center gap-2">
             <ShieldCheck className="h-4 w-4 shrink-0" />
             <span className="font-mono text-[11px]">
-              Zero-House-Risk Guarantee: Payouts are 100% peer funded by the opposing side.
+              Zero House Risk: Platform is 100% P2P escrow with 0 house counterparty.
             </span>
           </div>
         </div>

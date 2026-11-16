@@ -180,6 +180,7 @@ export default function Home() {
               demoBalance={demoBalance}
               onDemoWin={recordDemoWin}
               onDemoLoss={recordDemoLoss}
+              onDemoRefund={refundDemo}
             />
           )}
         </div>

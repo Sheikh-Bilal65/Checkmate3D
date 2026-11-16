@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import { useAccount } from "wagmi";
 import { ConnectButton } from "@rainbow-me/rainbowkit";
-import { Trophy, Clock, CheckCircle2, ChevronRight, ShieldCheck, Flame, Loader2, Sparkles, TrendingUp, Info } from "lucide-react";
+import { Trophy, Clock, CheckCircle2, ChevronRight, ShieldCheck, Flame, Loader2, Sparkles, TrendingUp, Info, XCircle } from "lucide-react";
 import { GameMode } from "@/lib/store";
 import { sounds } from "@/lib/sound";
 import confetti from "canvas-confetti";
@@ -14,6 +14,7 @@ interface CricketPoolProps {
   demoBalance: number;
   onDemoWin: (payout: number, profit?: number) => void;
   onDemoLoss: (wager: number) => void;
+  onDemoRefund?: (amount: number) => void;
 }
 
 interface UserCricketBet {
@@ -76,7 +77,7 @@ const INITIAL_MATCHES: MatchPool[] = [
   },
 ];
 
-export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss }: CricketPoolProps) {
+export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss, onDemoRefund }: CricketPoolProps) {
   const { isConnected } = useAccount();
   const { placeBet, isPending: isBetPending, isConfirming } = usePlaceCricketBetContract();
 
@@ -169,6 +170,33 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss }: Cricke
       console.error("On-chain cricket bet error:", err);
       setOnChainStatus(`Error: ${err?.shortMessage || err?.message || "Transaction rejected"}`);
     }
+  };
+
+  // Cancel bet with 100% full refund before match outcome
+  const handleCancelCricketBet = (betId: string) => {
+    const bet = userBets.find((b) => b.id === betId);
+    if (!bet || bet.status !== "ACTIVE") return;
+
+    if (mode === "demo" && onDemoRefund) {
+      onDemoRefund(bet.wager);
+    }
+
+    // Revert match pool
+    setMatches((prev) =>
+      prev.map((m) => {
+        if (m.id === bet.matchId) {
+          return {
+            ...m,
+            poolA: bet.option === 0 ? Math.max(0, m.poolA - bet.wager) : m.poolA,
+            poolB: bet.option === 1 ? Math.max(0, m.poolB - bet.wager) : m.poolB,
+          };
+        }
+        return m;
+      })
+    );
+
+    setUserBets((prev) => prev.filter((b) => b.id !== betId));
+    sounds.playLock();
   };
 
   // Provably fair match resolution simulator
@@ -357,26 +385,69 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss }: Cricke
             </div>
           </div>
 
-          {/* Wager Presets */}
-          <div className="mb-6">
-            <div className="flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-clash-muted mb-2">
+          {/* Wager Input & Quick Multipliers */}
+          <div className="bg-clash-dark/60 p-4 rounded-2xl border border-clash-border/50 mb-6 space-y-2">
+            <div className="flex items-center justify-between text-xs font-bold text-clash-muted uppercase tracking-wider">
               <span>Select Bet Amount</span>
               <span className="font-mono text-clash-green font-bold">
                 Balance: {demoBalance.toLocaleString()} {mode === "demo" ? "DEMO" : "USDT"}
               </span>
             </div>
-            <div className="grid grid-cols-4 gap-2">
-              {[25, 50, 100, 250].map((amt) => (
+
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1">
+                <input
+                  type="number"
+                  min="10"
+                  max={demoBalance}
+                  value={wager}
+                  onChange={(e) => setWager(Math.max(10, parseInt(e.target.value) || 10))}
+                  className="w-full rounded-xl bg-clash-card border border-clash-border px-3 py-2 text-sm font-mono font-bold text-white focus:outline-none focus:border-clash-saffron"
+                />
+                <span className="absolute right-3 top-2.5 text-xs font-bold text-clash-muted pointer-events-none">
+                  {mode === "demo" ? "DEMO" : "USDT"}
+                </span>
+              </div>
+
+              {/* Quick Multipliers: 1/2, 2x, Max */}
+              <div className="flex items-center gap-1 font-mono text-xs font-bold">
+                <button
+                  onClick={() => setWager((prev) => Math.max(10, Math.floor(prev / 2)))}
+                  className="rounded-xl px-2.5 py-2 bg-clash-card border border-clash-border text-clash-muted hover:text-white hover:border-clash-border/90"
+                  title="Half stake"
+                >
+                  ½
+                </button>
+                <button
+                  onClick={() => setWager((prev) => Math.min(demoBalance, prev * 2))}
+                  className="rounded-xl px-2.5 py-2 bg-clash-card border border-clash-border text-clash-muted hover:text-white hover:border-clash-border/90"
+                  title="Double stake"
+                >
+                  2x
+                </button>
+                <button
+                  onClick={() => setWager(Math.max(10, Math.floor(demoBalance)))}
+                  className="rounded-xl px-2.5 py-2 bg-clash-card border border-clash-border text-clash-gold hover:text-white hover:border-clash-gold/60"
+                  title="All in max stake"
+                >
+                  MAX
+                </button>
+              </div>
+            </div>
+
+            {/* Chip Presets */}
+            <div className="flex items-center justify-between gap-1.5 pt-1">
+              {[25, 50, 100, 250, 500].map((amt) => (
                 <button
                   key={amt}
                   onClick={() => setWager(amt)}
-                  className={`rounded-xl py-2.5 text-xs font-mono font-bold border transition-all ${
+                  className={`flex-1 rounded-xl py-1 text-xs font-mono font-bold border transition-all ${
                     wager === amt
                       ? "bg-clash-saffron/20 border-clash-saffron text-clash-saffron shadow-sm"
                       : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
                   }`}
                 >
-                  {amt} {mode === "demo" ? "DEMO" : "$"}
+                  {amt}
                 </button>
               ))}
             </div>
@@ -440,23 +511,34 @@ export function CricketPool({ mode, demoBalance, onDemoWin, onDemoLoss }: Cricke
                     </div>
 
                     {b.status === "ACTIVE" && (
-                      <button
-                        onClick={() => handleSimulateResult(b.id)}
-                        disabled={resolvingBetId === b.id}
-                        className="flex items-center gap-1.5 rounded-xl bg-clash-saffron/20 hover:bg-clash-saffron/30 border border-clash-saffron/40 px-3 py-1.5 text-xs font-bold text-clash-saffron transition-all"
-                      >
-                        {resolvingBetId === b.id ? (
-                          <>
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            <span>Simulating Over...</span>
-                          </>
-                        ) : (
-                          <>
-                            <Flame className="h-3.5 w-3.5" />
-                            <span>Simulate Match Result</span>
-                          </>
-                        )}
-                      </button>
+                      <div className="flex items-center gap-2">
+                        <button
+                          onClick={() => handleCancelCricketBet(b.id)}
+                          className="flex items-center gap-1 rounded-xl bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 px-3 py-1.5 text-xs font-bold text-red-400 transition-all hover:border-red-500"
+                          title="Cancel active cricket bet and receive 100% full refund immediately"
+                        >
+                          <XCircle className="h-3.5 w-3.5" />
+                          <span>Cancel Bet</span>
+                        </button>
+
+                        <button
+                          onClick={() => handleSimulateResult(b.id)}
+                          disabled={resolvingBetId === b.id}
+                          className="flex items-center gap-1.5 rounded-xl bg-clash-saffron/20 hover:bg-clash-saffron/30 border border-clash-saffron/40 px-3 py-1.5 text-xs font-bold text-clash-saffron transition-all"
+                        >
+                          {resolvingBetId === b.id ? (
+                            <>
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              <span>Simulating Over...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Flame className="h-3.5 w-3.5" />
+                              <span>Simulate Result</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
                     )}
                   </div>
                 ))}

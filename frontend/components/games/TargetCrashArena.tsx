@@ -22,6 +22,9 @@ import {
   Crown,
   AlertTriangle,
   Zap,
+  RefreshCw,
+  XCircle,
+  Check,
 } from "lucide-react";
 import { GameMode } from "@/lib/store";
 import { sounds } from "@/lib/sound";
@@ -406,12 +409,112 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
     }
   };
 
+  // Switch active choice between OVER and UNDER before launch
+  const handleSwitchChoice = () => {
+    if (!userBet) return;
+    if (status !== "COUNTDOWN" && status !== "OVERTIME") {
+      alert("⚠️ Rocket has launched! Cannot switch options during flight.");
+      return;
+    }
+
+    const targetChoice: "OVER" | "UNDER" = userBet.choice === "OVER" ? "UNDER" : "OVER";
+
+    if (targetChoice === "OVER" && isOverLocked) {
+      alert("🔒 OVER is currently capped (scale is too heavy).");
+      return;
+    }
+    if (targetChoice === "UNDER" && isUnderLocked) {
+      alert("🔒 UNDER is currently capped (scale is too heavy).");
+      return;
+    }
+
+    // 1. Shift weight on scale
+    if (userBet.choice === "OVER") {
+      setWeightOver((w) => Math.max(0, w - userBet.amount));
+      setWeightUnder((w) => w + userBet.amount);
+    } else {
+      setWeightUnder((w) => Math.max(0, w - userBet.amount));
+      setWeightOver((w) => w + userBet.amount);
+    }
+
+    // 2. Adjust cost difference based on discounts
+    const targetDiscountPct = targetChoice === "OVER" ? overDiscountPct : underDiscountPct;
+    const targetOdds = targetChoice === "OVER" ? overOdds : underOdds;
+    const newPaidCost = Math.round(userBet.amount * (1 - targetDiscountPct / 100));
+
+    const costDiff = newPaidCost - userBet.paidCost;
+    if (mode === "demo") {
+      if (costDiff > 0) {
+        if (demoBalance < costDiff) {
+          alert("Insufficient coins to switch to this side!");
+          if (userBet.choice === "OVER") {
+            setWeightOver((w) => w + userBet.amount);
+            setWeightUnder((w) => Math.max(0, w - userBet.amount));
+          } else {
+            setWeightUnder((w) => w + userBet.amount);
+            setWeightOver((w) => Math.max(0, w - userBet.amount));
+          }
+          return;
+        }
+        onDemoLoss(costDiff);
+      } else if (costDiff < 0 && onDemoRefund) {
+        onDemoRefund(Math.abs(costDiff));
+      }
+    }
+
+    sounds.playFlip();
+
+    setUserBet({
+      choice: targetChoice,
+      target: selectedTarget,
+      amount: userBet.amount,
+      paidCost: newPaidCost,
+      odds: targetOdds,
+    });
+
+    auditLogger.addLog(
+      "MATCHING",
+      `User switched active position from ${userBet.choice} to ${targetChoice} ${selectedTarget}x (${userBet.amount} stake, New Cost: ${newPaidCost}, Odds: ${targetOdds}x).`,
+      { oldChoice: userBet.choice, newChoice: targetChoice, stake: userBet.amount },
+      "info"
+    );
+  };
+
+  // Cancel active bet with 100% full refund before launch
+  const handleCancelBet = () => {
+    if (!userBet) return;
+    if (status !== "COUNTDOWN" && status !== "OVERTIME") {
+      alert("⚠️ Rocket has launched! Cannot cancel bets during flight.");
+      return;
+    }
+
+    if (userBet.choice === "OVER") {
+      setWeightOver((w) => Math.max(0, w - userBet.amount));
+    } else {
+      setWeightUnder((w) => Math.max(0, w - userBet.amount));
+    }
+
+    if (mode === "demo" && onDemoRefund) {
+      onDemoRefund(userBet.paidCost);
+    }
+
+    sounds.playLock();
+    auditLogger.addLog(
+      "MATCHING",
+      `User cancelled bet on ${userBet.choice} ${userBet.target}x. 100% refund of ${userBet.paidCost} coins credited.`,
+      { choice: userBet.choice, refundedAmount: userBet.paidCost },
+      "info"
+    );
+
+    setUserBet(null);
+  };
+
   const handlePlaceBet = (choice: "OVER" | "UNDER") => {
     if (status !== "COUNTDOWN" && status !== "OVERTIME") return;
 
-    // Prevent conflicting bet on opposite side within the same round
+    // If user clicks opposite option, seamlessly switch!
     if (userBet && userBet.choice !== choice) {
-      alert(`⚠️ You have already backed ${userBet.choice} with ${userBet.amount} coins this round! You cannot bet against yourself. Add more to ${userBet.choice} or wait for Round #${roundNumber + 1}.`);
+      handleSwitchChoice();
       return;
     }
 
@@ -557,24 +660,48 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
             )}
           </div>
 
-          {/* User's Current Accumulated Bet Status */}
+          {/* User's Current Active Bet with Live Option Switching & Cancellation */}
           {userBet && userBet.amount > 0 && (
-            <div className="mt-3 rounded-xl border border-clash-green/40 bg-clash-green/5 p-3 flex items-center justify-between text-xs">
-              <div className="flex items-center gap-2.5">
-                <span className="text-xl">{userBet.choice === "OVER" ? "🚀" : "💥"}</span>
+            <div className="mt-3 rounded-2xl border border-clash-green/40 bg-clash-green/5 p-4 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-3">
+                <span className="text-2xl">{userBet.choice === "OVER" ? "🚀" : "💥"}</span>
                 <div>
-                  <span className="font-bold text-white">Your Stake on {userBet.choice} {userBet.target.toFixed(2)}x:</span>
-                  <span className="block text-[11px] text-clash-muted">
-                    Total Stake: <strong className="text-clash-green font-mono">{userBet.amount} {mode === "demo" ? "DEMO" : "$"}</strong> (Paid: {userBet.paidCost}) • Locked Odds: <strong>{userBet.odds}x</strong>
+                  <div className="flex items-center gap-2">
+                    <span className="font-extrabold text-white text-sm">
+                      Backed {userBet.choice} {userBet.target.toFixed(2)}x
+                    </span>
+                    <span className="bg-clash-green/20 text-clash-green border border-clash-green/40 px-2 py-0.5 rounded-full font-mono text-[10px] font-bold">
+                      {userBet.odds}x Locked
+                    </span>
+                  </div>
+                  <span className="block text-[11px] text-clash-muted mt-0.5">
+                    Stake: <strong className="text-white font-mono">{userBet.amount}</strong> (Cost: {userBet.paidCost}) • Est. Return: <strong className="text-clash-green font-mono">+{(userBet.amount * userBet.odds).toFixed(1)}</strong>
                   </span>
                 </div>
               </div>
-              <div className="text-right font-mono">
-                <span className="text-[10px] text-clash-muted block">Potential Payout</span>
-                <span className="font-extrabold text-clash-green text-sm">
-                  +{(userBet.amount * userBet.odds).toFixed(1)} {mode === "demo" ? "DEMO" : "$"}
-                </span>
-              </div>
+
+              {/* Option Switching & Cancellation Controls Before Launch */}
+              {(status === "COUNTDOWN" || status === "OVERTIME") && (
+                <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
+                  <button
+                    onClick={handleSwitchChoice}
+                    className="flex items-center gap-1.5 rounded-xl bg-clash-card hover:bg-clash-subtle border border-clash-border px-3 py-1.5 text-xs font-bold text-amber-300 transition-all hover:border-amber-400"
+                    title={`Switch bet from ${userBet.choice} to ${userBet.choice === "OVER" ? "UNDER" : "OVER"}`}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>Switch to {userBet.choice === "OVER" ? "UNDER" : "OVER"}</span>
+                  </button>
+
+                  <button
+                    onClick={handleCancelBet}
+                    className="flex items-center gap-1.5 rounded-xl bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 px-3 py-1.5 text-xs font-bold text-red-400 transition-all hover:border-red-500"
+                    title="Cancel active bet and receive 100% full refund immediately"
+                  >
+                    <XCircle className="h-3.5 w-3.5" />
+                    <span>Cancel Bet</span>
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -703,21 +830,69 @@ export function TargetCrashArena({ mode, demoBalance, onDemoWin, onDemoLoss, onD
             </button>
           </div>
 
-          {/* Stake Presets */}
-          <div className="flex items-center justify-between gap-3 bg-clash-dark/60 p-3 rounded-2xl border border-clash-border/50">
-            <span className="text-xs uppercase font-bold text-clash-muted">Stake Per Click:</span>
+          {/* Stake Input & Quick Multipliers */}
+          <div className="bg-clash-dark/60 p-4 rounded-2xl border border-clash-border/50 space-y-2">
+            <div className="flex items-center justify-between text-xs font-bold text-clash-muted uppercase tracking-wider">
+              <span>Stake Amount</span>
+              <span className="font-mono text-clash-green">
+                Balance: {demoBalance.toLocaleString()} {mode === "demo" ? "DEMO" : "$"}
+              </span>
+            </div>
+
             <div className="flex items-center gap-2">
-              {[25, 50, 100, 250].map((amt) => (
+              <div className="relative flex-1">
+                <input
+                  type="number"
+                  min="10"
+                  max={demoBalance}
+                  value={selectedWager}
+                  onChange={(e) => setSelectedWager(Math.max(10, parseInt(e.target.value) || 10))}
+                  className="w-full rounded-xl bg-clash-card border border-clash-border px-3 py-2 text-sm font-mono font-bold text-white focus:outline-none focus:border-clash-green"
+                />
+                <span className="absolute right-3 top-2.5 text-xs font-bold text-clash-muted pointer-events-none">
+                  {mode === "demo" ? "DEMO" : "USDT"}
+                </span>
+              </div>
+
+              {/* Quick Multipliers: 1/2, 2x, Max */}
+              <div className="flex items-center gap-1 font-mono text-xs font-bold">
+                <button
+                  onClick={() => setSelectedWager((prev) => Math.max(10, Math.floor(prev / 2)))}
+                  className="rounded-xl px-2.5 py-2 bg-clash-card border border-clash-border text-clash-muted hover:text-white hover:border-clash-border/90"
+                  title="Half stake"
+                >
+                  ½
+                </button>
+                <button
+                  onClick={() => setSelectedWager((prev) => Math.min(demoBalance, prev * 2))}
+                  className="rounded-xl px-2.5 py-2 bg-clash-card border border-clash-border text-clash-muted hover:text-white hover:border-clash-border/90"
+                  title="Double stake"
+                >
+                  2x
+                </button>
+                <button
+                  onClick={() => setSelectedWager(Math.max(10, Math.floor(demoBalance)))}
+                  className="rounded-xl px-2.5 py-2 bg-clash-card border border-clash-border text-clash-gold hover:text-white hover:border-clash-gold/60"
+                  title="All in max stake"
+                >
+                  MAX
+                </button>
+              </div>
+            </div>
+
+            {/* Chip Presets */}
+            <div className="flex items-center justify-between gap-1.5 pt-1">
+              {[25, 50, 100, 250, 500].map((amt) => (
                 <button
                   key={amt}
                   onClick={() => setSelectedWager(amt)}
-                  className={`rounded-xl px-3 py-1 text-xs font-mono font-bold border transition-all ${
+                  className={`flex-1 rounded-xl py-1 text-xs font-mono font-bold border transition-all ${
                     selectedWager === amt
                       ? "bg-clash-green/20 border-clash-green text-clash-green shadow-sm"
                       : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
                   }`}
                 >
-                  {amt} {mode === "demo" ? "DEMO" : "$"}
+                  {amt}
                 </button>
               ))}
             </div>
