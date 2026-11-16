@@ -12,11 +12,14 @@ import {
   Volume2,
   VolumeX,
   Scale,
+  Activity,
+  Cpu,
 } from "lucide-react";
 import { GameMode } from "@/lib/store";
 import { sounds } from "@/lib/sound";
 import { HowItWorksModal } from "./HowItWorksModal";
 import { ProvablyFairModal } from "./ProvablyFairModal";
+import { LoadStressTester } from "./LoadStressTester";
 
 interface NavbarProps {
   mode: GameMode;
@@ -39,6 +42,7 @@ export function Navbar({
   const [isMuted, setIsMuted] = useState<boolean>(sounds.isMuted);
   const [isHowItWorksOpen, setIsHowItWorksOpen] = useState<boolean>(false);
   const [isFairnessOpen, setIsFairnessOpen] = useState<boolean>(false);
+  const [isStressTesterOpen, setIsStressTesterOpen] = useState<boolean>(false);
 
   const handleToggleSound = () => {
     const muted = sounds.toggleMute();
@@ -74,18 +78,18 @@ export function Navbar({
                 </span>
               </div>
               <p className="text-[11px] text-clash-muted hidden sm:block">
-                Zero-House-Risk • Parimutuel AMM • Provably Fair
+                Sub-ms NanoEngine • Zero-House-Risk • Parimutuel AMM
               </p>
             </div>
           </div>
 
           {/* Center: Dual-Mode Switcher & Guides */}
-          <div className="hidden md:flex items-center gap-3">
+          <div className="hidden md:flex items-center gap-2.5">
             {/* Dual Mode Switcher */}
             <div className="flex items-center gap-1 rounded-2xl bg-clash-card p-1 border border-clash-border shadow-inner">
               <button
                 onClick={() => setGameMode("demo")}
-                className={`flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-extrabold transition-all ${
+                className={`flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-extrabold transition-all ${
                   mode === "demo"
                     ? "bg-clash-gold/20 text-clash-gold border border-clash-gold/40 shadow-sm"
                     : "text-clash-muted hover:text-white"
@@ -96,7 +100,7 @@ export function Navbar({
               </button>
               <button
                 onClick={() => setGameMode("real")}
-                className={`flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-extrabold transition-all ${
+                className={`flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-extrabold transition-all ${
                   mode === "real"
                     ? "bg-clash-green text-black shadow-[0_0_12px_rgba(0,231,1,0.4)]"
                     : "text-clash-muted hover:text-white"
@@ -107,7 +111,7 @@ export function Navbar({
               </button>
             </div>
 
-            {/* Quick Education Buttons */}
+            {/* Quick Education & Benchmark Buttons */}
             <button
               onClick={() => {
                 if (onOpenHowItWorks) onOpenHowItWorks();
@@ -125,6 +129,15 @@ export function Navbar({
             >
               <ShieldCheck className="h-3.5 w-3.5 text-clash-gold" />
               <span>Provably Fair</span>
+            </button>
+
+            <button
+              onClick={() => setIsStressTesterOpen(true)}
+              className="flex items-center gap-1.5 rounded-xl bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-500/30 px-3 py-1.5 text-xs font-bold text-cyan-300 transition-all hover:border-cyan-400"
+              title="Test NanoEngine sub-millisecond trigger throughput under heavy server load"
+            >
+              <Cpu className="h-3.5 w-3.5 text-cyan-400" />
+              <span>Load Tester</span>
             </button>
           </div>
 
@@ -211,7 +224,7 @@ export function Navbar({
               className="text-clash-muted hover:text-white flex items-center gap-1 text-[11px] font-bold"
             >
               <HelpCircle className="h-3 w-3 text-clash-green" />
-              <span>How It Works</span>
+              <span>Guide</span>
             </button>
             <button
               onClick={() => setIsFairnessOpen(true)}
@@ -219,6 +232,13 @@ export function Navbar({
             >
               <ShieldCheck className="h-3 w-3 text-clash-gold" />
               <span>Fair</span>
+            </button>
+            <button
+              onClick={() => setIsStressTesterOpen(true)}
+              className="text-cyan-400 hover:text-cyan-300 flex items-center gap-1 text-[11px] font-bold"
+            >
+              <Cpu className="h-3 w-3 text-cyan-400" />
+              <span>Load Test</span>
             </button>
           </div>
         </div>
@@ -232,6 +252,10 @@ export function Navbar({
       <ProvablyFairModal
         isOpen={isFairnessOpen}
         onClose={() => setIsFairnessOpen(false)}
+      />
+      <LoadStressTester
+        isOpen={isStressTesterOpen}
+        onClose={() => setIsStressTesterOpen(false)}
       />
     </>
   );
