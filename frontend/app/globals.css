@@ -21,8 +21,103 @@ body {
   display: none;
 }
 
-/* Hide scrollbar for IE, Edge and Firefox */
 .no-scrollbar {
-  -ms-overflow-style: none;  /* IE and Edge */
-  scrollbar-width: none;  /* Firefox */
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* 3D Realistic Coin Flip Styles */
+.coin-container {
+  perspective: 1200px;
+}
+
+.coin-3d {
+  width: 130px;
+  height: 130px;
+  position: relative;
+  transform-style: preserve-3d;
+  transition: transform 0.1s ease-out;
+}
+
+.coin-face {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  backface-visibility: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 
+    inset 0 0 15px rgba(255, 255, 255, 0.4),
+    inset 0 0 30px rgba(180, 130, 20, 0.8),
+    0 0 25px rgba(255, 215, 0, 0.35),
+    0 15px 25px rgba(0, 0, 0, 0.6);
+  border: 4px solid #F59E0B;
+}
+
+.coin-front {
+  background: radial-gradient(circle at 35% 35%, #FDE047, #F59E0B 55%, #B45309 85%, #78350F 100%);
+  transform: rotateY(0deg);
+}
+
+.coin-back {
+  background: radial-gradient(circle at 35% 35%, #FDE047, #D97706 55%, #92400E 85%, #451A03 100%);
+  transform: rotateY(180deg);
+}
+
+/* 3D Coin Edge Ridges for realism */
+.coin-edge {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  border: 3px dashed rgba(245, 158, 11, 0.6);
+  pointer-events: none;
+}
+
+/* Keyframes for High-Velocity 3D Flipping */
+@keyframes coinFlipHighHeads {
+  0% {
+    transform: translateY(0) rotateX(0deg) rotateY(0deg);
+  }
+  30% {
+    transform: translateY(-90px) rotateX(1080deg) rotateY(360deg) scale(1.15);
+  }
+  70% {
+    transform: translateY(-40px) rotateX(2160deg) rotateY(720deg) scale(1.05);
+  }
+  90% {
+    transform: translateY(10px) rotateX(2880deg) rotateY(1080deg) scale(0.98);
+  }
+  100% {
+    transform: translateY(0) rotateX(2880deg) rotateY(0deg) scale(1);
+  }
+}
+
+@keyframes coinFlipHighTails {
+  0% {
+    transform: translateY(0) rotateX(0deg) rotateY(0deg);
+  }
+  30% {
+    transform: translateY(-90px) rotateX(1080deg) rotateY(360deg) scale(1.15);
+  }
+  70% {
+    transform: translateY(-40px) rotateX(2160deg) rotateY(720deg) scale(1.05);
+  }
+  90% {
+    transform: translateY(10px) rotateX(2880deg) rotateY(1080deg) scale(0.98);
+  }
+  100% {
+    transform: translateY(0) rotateX(2880deg) rotateY(180deg) scale(1);
+  }
+}
+
+.animate-coin-heads {
+  animation: coinFlipHighHeads 2s cubic-bezier(0.2, 0.8, 0.3, 1) forwards;
+}
+
+.animate-coin-tails {
+  animation: coinFlipHighTails 2s cubic-bezier(0.2, 0.8, 0.3, 1) forwards;
 }
