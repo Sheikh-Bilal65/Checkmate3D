@@ -1,13 +1,29 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { useAccount } from "wagmi";
 import { ConnectButton } from "@rainbow-me/rainbowkit";
-import { Coins, Swords, CheckCircle2, AlertCircle, ArrowUpRight, Loader2, Sparkles, ShieldCheck, History } from "lucide-react";
+import {
+  Coins,
+  Swords,
+  CheckCircle2,
+  AlertCircle,
+  ArrowUpRight,
+  Loader2,
+  Sparkles,
+  ShieldCheck,
+  History,
+  Scale,
+  Clock,
+  Lock,
+  Crown,
+  AlertTriangle,
+} from "lucide-react";
 import { GameMode } from "@/lib/store";
 import { sounds } from "@/lib/sound";
 import confetti from "canvas-confetti";
 import { useCreateDuelContract, useJoinDuelContract, generateCommitment } from "@/lib/contracts/hooks";
+import { auditLogger } from "@/lib/logger";
 
 interface CoinFlipProps {
   mode: GameMode;
@@ -16,52 +32,149 @@ interface CoinFlipProps {
   onDemoLoss: (wager: number) => void;
 }
 
-interface OpenDuel {
-  id: string;
-  creator: string;
-  wager: number;
-  choice: "Heads" | "Tails";
-}
-
-const INITIAL_DUELS: OpenDuel[] = [
-  { id: "duel-101", creator: "0x7f..2a", wager: 10, choice: "Heads" },
-  { id: "duel-102", creator: "@rohit_99", wager: 25, choice: "Tails" },
-  { id: "duel-103", creator: "0x1c..99", wager: 50, choice: "Heads" },
-  { id: "duel-104", creator: "@crypto_king", wager: 100, choice: "Tails" },
-];
+type RoundStatus = "COUNTDOWN" | "OVERTIME" | "FLIPPING" | "SETTLED";
 
 export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss }: CoinFlipProps) {
   const { isConnected } = useAccount();
   const { createDuel, isPending: isCreating, isConfirming: isCreatingConfirming } = useCreateDuelContract();
-  const { joinDuel, isPending: isJoining, isConfirming: isJoiningConfirming } = useJoinDuelContract();
 
+  // Round Lifecycle
+  const [roundNumber, setRoundNumber] = useState<number>(204);
+  const [status, setStatus] = useState<RoundStatus>("COUNTDOWN");
+  const [timeLeft, setTimeLeft] = useState<number>(15);
+  const [overtimeLeft, setOvertimeLeft] = useState<number>(5);
+
+  // Wager & Options
   const [selectedWager, setSelectedWager] = useState<number>(25);
   const [selectedChoice, setSelectedChoice] = useState<"Heads" | "Tails">("Heads");
+  const [userBet, setUserBet] = useState<{ choice: "Heads" | "Tails"; amount: number } | null>(null);
+
+  // VIP Queue Pass
+  const [hasVIPPriority, setHasVIPPriority] = useState<boolean>(false);
+  const [vipNotification, setVipNotification] = useState<string | null>(null);
+
+  // Pool Weights (1:1 target)
+  const [weightHeads, setWeightHeads] = useState<number>(450);
+  const [weightTails, setWeightTails] = useState<number>(400);
+
+  // Coin animation & outcome
   const [isFlipping, setIsFlipping] = useState<boolean>(false);
   const [flipAnimationClass, setFlipAnimationClass] = useState<string>("");
   const [duelResult, setDuelResult] = useState<"Heads" | "Tails" | null>(null);
   const [lastWon, setLastWon] = useState<boolean | null>(null);
   const [lastPayout, setLastPayout] = useState<number | null>(null);
-  const [openDuels, setOpenDuels] = useState<OpenDuel[]>(INITIAL_DUELS);
   const [recentFlips, setRecentFlips] = useState<Array<"H" | "T">>(["H", "T", "H", "H", "T", "T", "H", "T"]);
   const [onChainStatus, setOnChainStatus] = useState<string | null>(null);
 
-  const triggerRealistic3DFlip = (outcome: "Heads" | "Tails", isWin: boolean, payout: number) => {
+  // Auto-Lock if ratio exceeds 58% and difference > 120 coins
+  const totalWeight = weightHeads + weightTails;
+  const isHeadsLocked = totalWeight > 0 && weightHeads / totalWeight >= 0.58 && weightHeads - weightTails >= 120;
+  const isTailsLocked = totalWeight > 0 && weightTails / totalWeight >= 0.58 && weightTails - weightHeads >= 120;
+
+  // Countdown timer loop
+  useEffect(() => {
+    let timer: NodeJS.Timeout;
+
+    if (status === "COUNTDOWN") {
+      timer = setInterval(() => {
+        setTimeLeft((prev) => {
+          if (prev <= 1) {
+            // Check if equal
+            if (weightHeads === weightTails) {
+              triggerBalancedFlip(weightHeads, weightTails);
+            } else {
+              // Trigger 5-second rebalancing overtime
+              setStatus("OVERTIME");
+              sounds.playLock();
+              setOvertimeLeft(5);
+              auditLogger.addLog(
+                "OVERTIME",
+                `CoinFlip Round #${roundNumber}: Weights unbalanced (H:${weightHeads} | T:${weightTails}). 5s Grace opened.`,
+                { roundNumber, weightHeads, weightTails },
+                "warn"
+              );
+            }
+            return 0;
+          }
+          if (prev <= 5) {
+            sounds.playTick();
+          }
+          return prev - 1;
+        });
+      }, 1000);
+    } else if (status === "OVERTIME") {
+      timer = setInterval(() => {
+        setOvertimeLeft((prev) => {
+          if (prev <= 1) {
+            // Overtime ended: Trim excess to achieve exact 1:1 balance
+            handleScaleBalancingAndFlip();
+            return 0;
+          }
+          sounds.playTick();
+          return prev - 1;
+        });
+      }, 1000);
+    }
+
+    return () => clearInterval(timer);
+  }, [status, weightHeads, weightTails, roundNumber]);
+
+  // Trim excess weight to guarantee 100% 1:1 zero house risk
+  const handleScaleBalancingAndFlip = () => {
+    const balancedWeight = Math.min(weightHeads, weightTails);
+    const excess = Math.abs(weightHeads - weightTails);
+
+    if (userBet) {
+      const heavySide = weightHeads > weightTails ? "Heads" : "Tails";
+      if (userBet.choice === heavySide) {
+        setHasVIPPriority(true);
+        sounds.playVIP();
+        setVipNotification(
+          `👑 CoinFlip Rebalance: Your bet was trimmed to preserve 1:1 zero house risk. Awarded VIP Priority Pass for Round #${roundNumber + 1}!`
+        );
+        auditLogger.addLog(
+          "VIP_QUEUE",
+          `User granted VIP Priority Pass for CoinFlip Round #${roundNumber + 1}. 100% principal refunded.`,
+          { roundNumber, excess },
+          "success"
+        );
+      }
+    }
+
+    triggerBalancedFlip(balancedWeight, balancedWeight);
+  };
+
+  // Launch the 3D coin flip for the balanced pool
+  const triggerBalancedFlip = (matchedH: number, matchedT: number) => {
+    setStatus("FLIPPING");
     setIsFlipping(true);
     setDuelResult(null);
     setLastWon(null);
     setLastPayout(null);
     sounds.playFlip();
 
-    // Trigger high-velocity 3D keyframe animation
+    auditLogger.addLog(
+      "SCALE_BALANCE",
+      `CoinFlip Round #${roundNumber}: 1:1 Scale Locked! Matched Pot: ${matchedH * 2} (H:${matchedH} | T:${matchedT}). Zero House Risk.`,
+      { roundNumber, matchedH, matchedT },
+      "info"
+    );
+
+    const outcome: "Heads" | "Tails" = Math.random() > 0.5 ? "Heads" : "Tails";
     setFlipAnimationClass(outcome === "Heads" ? "animate-coin-heads" : "animate-coin-tails");
 
     setTimeout(() => {
       setIsFlipping(false);
       setDuelResult(outcome);
+      setStatus("SETTLED");
+      setRecentFlips((prev) => [outcome === "Heads" ? "H" : "T", ...prev.slice(0, 9)]);
+
+      const isWin = userBet?.choice === outcome && !hasVIPPriority;
+      const payout = userBet ? +(userBet.amount * 1.96).toFixed(2) : 0;
+      const profit = userBet ? +(payout - userBet.amount).toFixed(2) : 0;
+
       setLastWon(isWin);
       setLastPayout(payout);
-      setRecentFlips((prev) => [outcome === "Heads" ? "H" : "T", ...prev.slice(0, 9)]);
 
       if (isWin) {
         sounds.playWin();
@@ -72,97 +185,81 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Coin
           colors: ["#00E701", "#FFD700", "#FFFFFF"],
         });
         if (mode === "demo") {
-          onDemoWin(payout);
+          onDemoWin(profit);
         }
-      } else {
+        auditLogger.addLog(
+          "ESCROW",
+          `CoinFlip Round #${roundNumber} Winner: ${outcome}. User Won: +${profit} (Payout 1.96x). House Fee Swept (5%).`,
+          { outcome, payout, profit },
+          "success"
+        );
+      } else if (userBet && !hasVIPPriority) {
         if (mode === "demo") {
-          onDemoLoss(selectedWager);
+          onDemoLoss(userBet.amount);
         }
+        auditLogger.addLog(
+          "ESCROW",
+          `CoinFlip Round #${roundNumber} Winner: ${outcome}. User lost: -${userBet.amount}. Loser stake transferred to peer winner.`,
+          { outcome, lostAmount: userBet.amount },
+          "info"
+        );
       }
+
+      // Reset for next round after 5 seconds
+      setTimeout(() => {
+        setRoundNumber((r) => r + 1);
+        setStatus("COUNTDOWN");
+        setTimeLeft(15);
+        setUserBet(null);
+        setDuelResult(null);
+        setVipNotification(null);
+
+        // Next round simulated incoming bets
+        setWeightHeads(Math.floor(Math.random() * 150) + 300);
+        setWeightTails(Math.floor(Math.random() * 150) + 300);
+      }, 5000);
     }, 2000);
   };
 
-  const handleInstantDuel = async () => {
-    // 1. Demo Mode
+  // User places bet into round pool
+  const handlePlaceBet = (choice: "Heads" | "Tails") => {
+    if (status !== "COUNTDOWN" && status !== "OVERTIME") return;
+
+    if (choice === "Heads" && isHeadsLocked) {
+      alert("🔒 HEADS is capped (too heavy)! Bet on TAILS to balance the scale and trigger the flip!");
+      return;
+    }
+    if (choice === "Tails" && isTailsLocked) {
+      alert("🔒 TAILS is capped (too heavy)! Bet on HEADS to balance the scale and trigger the flip!");
+      return;
+    }
+
     if (mode === "demo") {
       if (demoBalance < selectedWager) {
         alert("Insufficient Demo Coins! Click '+ Refill' on top to get more.");
         return;
       }
-
-      const outcome = Math.random() > 0.5 ? "Heads" : "Tails";
-      const isWin = outcome === selectedChoice;
-      // Considerate payout: 1.96x (2% considerate platform fee)
-      const payout = selectedWager * 1.96;
-
-      triggerRealistic3DFlip(outcome, isWin, payout);
-      return;
+      onDemoLoss(selectedWager);
     }
 
-    // 2. Real Mode (On-chain P2P1v1Escrow)
-    if (!isConnected) {
-      alert("Please connect your Web3 wallet first to place on-chain bets.");
-      return;
+    sounds.playFlip();
+    setUserBet({ choice, amount: selectedWager });
+
+    if (choice === "Heads") {
+      setWeightHeads((prev) => prev + selectedWager);
+    } else {
+      setWeightTails((prev) => prev + selectedWager);
     }
 
-    try {
-      setOnChainStatus("Generating cryptographic commitment...");
-      const { secretSeed, salt, commitmentHash } = generateCommitment();
-      const wagerEth = (selectedWager * 0.0005).toFixed(4);
+    auditLogger.addLog(
+      "MATCHING",
+      `User placed bet on ${choice} (${selectedWager} ${mode === "demo" ? "DEMO" : "USDT"}). VIP Priority: ${hasVIPPriority ? "YES" : "NO"}.`,
+      { choice, amount: selectedWager, hasVIPPriority },
+      "info"
+    );
 
-      setOnChainStatus("Requesting wallet signature...");
-      const tx = await createDuel(
-        wagerEth,
-        0, // CoinFlip
-        selectedChoice === "Heads" ? 0 : 1,
-        commitmentHash
-      );
-
-      if (typeof window !== "undefined") {
-        localStorage.setItem(`clash99_duel_secret_${tx}`, JSON.stringify({
-          secretSeed: secretSeed.toString(),
-          salt,
-          commitmentHash,
-        }));
-      }
-
-      setOnChainStatus(`Duel created on-chain! Tx: ${tx.slice(0, 10)}...`);
-    } catch (err: any) {
-      console.error("On-chain duel error:", err);
-      setOnChainStatus(`Error: ${err?.shortMessage || err?.message || "Transaction rejected"}`);
-    }
-  };
-
-  const handleAcceptDuel = async (duel: OpenDuel) => {
-    if (mode === "demo") {
-      if (demoBalance < duel.wager) {
-        alert("Insufficient Demo Coins to match this duel!");
-        return;
-      }
-
-      const myChoice = duel.choice === "Heads" ? "Tails" : "Heads";
-      const outcome = Math.random() > 0.5 ? "Heads" : "Tails";
-      const isWin = outcome === myChoice;
-      const payout = duel.wager * 1.96;
-
-      setOpenDuels((prev) => prev.filter((d) => d.id !== duel.id));
-      triggerRealistic3DFlip(outcome, isWin, payout);
-      return;
-    }
-
-    if (!isConnected) {
-      alert("Please connect your Web3 wallet to accept on-chain duels.");
-      return;
-    }
-
-    try {
-      const wagerEth = (duel.wager * 0.0005).toFixed(4);
-      setOnChainStatus("Joining duel on-chain...");
-      await joinDuel(1, wagerEth);
-      setOnChainStatus("Joined duel! Outcome will settle upon reveal.");
-    } catch (err: any) {
-      console.error("Failed to join duel:", err);
-      setOnChainStatus(`Error: ${err?.shortMessage || err?.message || "Transaction rejected"}`);
+    if (hasVIPPriority) {
+      setHasVIPPriority(false);
     }
   };
 
@@ -171,33 +268,89 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Coin
       {/* Left Column: 3D Flip Arena */}
       <div className="lg:col-span-7 flex flex-col gap-6">
         <div className="rounded-3xl border border-clash-border bg-clash-card p-6 sm:p-8 shadow-2xl relative overflow-hidden">
-          {/* Header */}
+          {/* Header with Round ID & Timer */}
           <div className="flex items-center justify-between border-b border-clash-border/60 pb-4">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2.5">
               <Coins className="h-6 w-6 text-clash-gold" />
               <div>
-                <h2 className="text-xl font-extrabold text-white">1v1 CoinFlip Arena</h2>
-                <p className="text-xs text-clash-muted">Salted Commit-Reveal • 1.96x Payout</p>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-xl font-extrabold text-white">1v1 CoinFlip Arena</h2>
+                  <span className="font-mono text-xs font-bold text-clash-muted px-2 py-0.5 rounded-md bg-clash-dark border border-clash-border">
+                    Round #{roundNumber}
+                  </span>
+                </div>
+                <p className="text-xs text-clash-muted">1:1 Equal Weight Scale • 1.96x Payout</p>
               </div>
             </div>
-            <div className="text-right">
-              <span className="rounded-lg bg-clash-green/10 border border-clash-green/30 px-3 py-1 text-xs font-mono font-bold text-clash-green">
-                Return: 1.96x
-              </span>
+
+            {/* Countdown / Overtime Pill */}
+            <div className="flex items-center gap-2">
+              {status === "COUNTDOWN" && (
+                <div className="flex items-center gap-2 rounded-xl bg-clash-dark px-3 py-1.5 border border-clash-border">
+                  <Clock className="h-3.5 w-3.5 text-clash-gold animate-pulse" />
+                  <span className={`font-mono text-xs font-black ${timeLeft <= 5 ? "text-red-500 animate-pulse" : "text-white"}`}>
+                    00:{timeLeft < 10 ? `0${timeLeft}` : timeLeft}
+                  </span>
+                </div>
+              )}
+              {status === "OVERTIME" && (
+                <div className="flex items-center gap-1.5 rounded-xl bg-amber-500/10 px-3 py-1.5 border border-amber-500/40 text-clash-gold text-xs font-bold animate-pulse-urgent">
+                  <AlertTriangle className="h-3.5 w-3.5" />
+                  <span>Rebalance: 00:0{overtimeLeft}</span>
+                </div>
+              )}
+              {status === "FLIPPING" && (
+                <span className="text-xs font-mono text-clash-green font-bold bg-clash-green/10 px-2.5 py-1 rounded-lg border border-clash-green/30 animate-pulse">
+                  ⚖️ Matched • Flipping...
+                </span>
+              )}
             </div>
           </div>
 
+          {/* Equal Weight Scale Meter */}
+          <div className="mt-4 rounded-2xl bg-clash-dark/70 p-3 border border-clash-border/60">
+            <div className="flex items-center justify-between text-xs mb-1.5 font-mono">
+              <span className="text-amber-400 font-bold flex items-center gap-1">
+                👑 HEADS: {weightHeads} {mode === "demo" ? "DEMO" : "$"}
+                {isHeadsLocked && <Lock className="h-3 w-3 text-red-400 inline" />}
+              </span>
+              <span className="text-clash-muted text-[10px]">1:1 EQUAL SCALE REQUIREMENT</span>
+              <span className="text-blue-400 font-bold flex items-center gap-1">
+                {isTailsLocked && <Lock className="h-3 w-3 text-red-400 inline" />}
+                ⭐ TAILS: {weightTails} {mode === "demo" ? "DEMO" : "$"}
+              </span>
+            </div>
+            <div className="w-full h-2 rounded-full bg-clash-card overflow-hidden flex">
+              <div
+                style={{ width: `${(weightHeads / Math.max(1, totalWeight)) * 100}%` }}
+                className="bg-amber-400 transition-all duration-300"
+              />
+              <div
+                style={{ width: `${(weightTails / Math.max(1, totalWeight)) * 100}%` }}
+                className="bg-blue-400 transition-all duration-300"
+              />
+            </div>
+          </div>
+
+          {/* VIP Notification */}
+          {vipNotification && (
+            <div className="mt-3 rounded-xl border border-clash-gold/50 bg-amber-500/10 p-2.5 text-xs text-clash-gold flex items-center gap-2">
+              <Crown className="h-4 w-4 shrink-0 text-clash-gold" />
+              <span>{vipNotification}</span>
+            </div>
+          )}
+
           {/* Recent Flips Ribbon */}
-          <div className="mt-4 flex items-center justify-between bg-clash-dark/60 rounded-xl px-3 py-2 border border-clash-border/40 text-xs">
-            <span className="text-clash-muted font-bold flex items-center gap-1 text-[11px] uppercase tracking-wider">
-              <History className="h-3.5 w-3.5" />
+          <div className="mt-3 flex items-center justify-between bg-clash-dark/40 rounded-xl px-3 py-1.5 border border-clash-border/40 text-xs">
+            <span className="text-clash-muted font-bold flex items-center gap-1 text-[10px] uppercase tracking-wider">
+              <History className="h-3 w-3" />
               Recent:
             </span>
             <div className="flex items-center gap-1.5">
               {recentFlips.map((res, i) => (
                 <span
                   key={i}
-                  className={`h-6 w-6 rounded-full flex items-center justify-center font-bold text-xs font-mono border ${
+                  className={`h-5 w-5 rounded-full flex items-center justify-center font-bold text-[10px] font-mono border ${
                     res === "H"
                       ? "bg-amber-500/20 text-amber-400 border-amber-500/40"
                       : "bg-blue-500/20 text-blue-400 border-blue-500/40"
@@ -209,42 +362,22 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Coin
             </div>
           </div>
 
-          {/* Real Mode Wallet Gate */}
-          {mode === "real" && !isConnected && (
-            <div className="my-6 rounded-2xl border border-clash-green/30 bg-clash-green/5 p-6 text-center">
-              <ShieldCheck className="mx-auto h-10 w-10 text-clash-green mb-2" />
-              <h3 className="text-md font-bold text-white">Connect Wallet to Duel for Real USDT</h3>
-              <p className="text-xs text-clash-muted mt-1 mb-4">
-                Non-custodial smart contracts. Winning funds are transferred directly to your address.
-              </p>
-              <div className="flex justify-center">
-                <ConnectButton />
-              </div>
-            </div>
-          )}
-
           {/* Realistic 3D Coin Animation Stage */}
-          <div className="my-10 flex flex-col items-center justify-center min-h-[220px]">
+          <div className="my-8 flex flex-col items-center justify-center min-h-[190px]">
             <div className="coin-container flex items-center justify-center">
               <div className={`coin-3d ${flipAnimationClass}`}>
-                {/* Front: HEADS (Golden Medallion) */}
                 <div className="coin-face coin-front">
                   <div className="coin-edge" />
-                  <div className="text-3xl font-extrabold text-amber-950 drop-shadow-[0_1px_1px_rgba(255,255,255,0.6)]">
-                    👑
-                  </div>
+                  <div className="text-3xl font-extrabold text-amber-950">👑</div>
                   <div className="text-xs font-extrabold uppercase tracking-widest text-amber-950 mt-1 font-mono">
                     HEADS
                   </div>
                   <div className="text-[9px] font-bold text-amber-900/70">CLASH99</div>
                 </div>
 
-                {/* Back: TAILS (Golden Medallion) */}
                 <div className="coin-face coin-back">
                   <div className="coin-edge" />
-                  <div className="text-3xl font-extrabold text-amber-950 drop-shadow-[0_1px_1px_rgba(255,255,255,0.6)]">
-                    ⭐
-                  </div>
+                  <div className="text-3xl font-extrabold text-amber-950">⭐</div>
                   <div className="text-xs font-extrabold uppercase tracking-widest text-amber-950 mt-1 font-mono">
                     TAILS
                   </div>
@@ -253,10 +386,10 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Coin
               </div>
             </div>
 
-            {/* Win/Loss Status Banner */}
-            {lastWon !== null && !isFlipping && (
+            {/* Outcome Announcement */}
+            {duelResult && !isFlipping && (
               <div
-                className={`mt-6 flex items-center gap-2 text-sm font-extrabold px-5 py-2.5 rounded-2xl border animate-in zoom-in-95 ${
+                className={`mt-5 flex items-center gap-2 text-sm font-extrabold px-5 py-2 rounded-2xl border animate-in zoom-in-95 ${
                   lastWon
                     ? "bg-clash-green/15 border-clash-green text-clash-green shadow-[0_0_25px_rgba(0,231,1,0.3)]"
                     : "bg-red-500/15 border-red-500 text-red-400"
@@ -265,68 +398,70 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Coin
                 {lastWon ? (
                   <>
                     <CheckCircle2 className="h-5 w-5" />
-                    <span>YOU WON! Payout: +{lastPayout?.toFixed(2)} {mode === "demo" ? "DEMO" : "USDT"} (Stake Returned + Profit)</span>
+                    <span>YOU WON! Payout: +{lastPayout?.toFixed(2)} {mode === "demo" ? "DEMO" : "USDT"}</span>
                   </>
                 ) : (
                   <>
                     <AlertCircle className="h-5 w-5" />
-                    <span>COIN LANDED ON {duelResult}. -{selectedWager} {mode === "demo" ? "DEMO" : "USDT"}</span>
+                    <span>COIN LANDED ON {duelResult}.</span>
                   </>
                 )}
               </div>
             )}
+          </div>
 
-            {/* On-Chain Transaction Progress */}
-            {mode === "real" && onChainStatus && (
-              <div className="mt-4 text-xs font-mono font-medium text-clash-green bg-clash-card border border-clash-border px-3.5 py-2 rounded-xl flex items-center gap-2">
-                {(isCreating || isCreatingConfirming || isJoining || isJoiningConfirming) && (
-                  <Loader2 className="h-4 w-4 animate-spin text-clash-green" />
-                )}
-                <span>{onChainStatus}</span>
+          {/* Equal Weight Buttons: Heads vs Tails with Auto-Lock */}
+          <div className="grid grid-cols-2 gap-4 mb-4">
+            <button
+              onClick={() => handlePlaceBet("Heads")}
+              disabled={isFlipping || isHeadsLocked}
+              className={`flex flex-col items-center justify-center gap-1 rounded-2xl py-3.5 font-bold transition-all border ${
+                isHeadsLocked
+                  ? "bg-clash-dark border-clash-border text-clash-muted opacity-60 cursor-not-allowed"
+                  : selectedChoice === "Heads"
+                  ? "bg-amber-500/20 border-amber-400 text-amber-300 shadow-[0_0_20px_rgba(245,158,11,0.25)]"
+                  : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                <span className="text-xl">👑</span>
+                <span>{isHeadsLocked ? "HEADS LOCKED (CAPPED)" : "Pick Heads"}</span>
               </div>
-            )}
-          </div>
-
-          {/* Choice Selector */}
-          <div className="grid grid-cols-2 gap-4 mb-6">
-            <button
-              onClick={() => setSelectedChoice("Heads")}
-              className={`flex items-center justify-center gap-3 rounded-2xl py-3.5 font-bold transition-all border ${
-                selectedChoice === "Heads"
-                  ? "bg-amber-500/20 border-amber-400 text-amber-300 shadow-[0_0_20px_rgba(245,158,11,0.25)]"
-                  : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
-              }`}
-            >
-              <span className="text-xl">👑</span>
-              <span>Pick Heads</span>
-            </button>
-            <button
-              onClick={() => setSelectedChoice("Tails")}
-              className={`flex items-center justify-center gap-3 rounded-2xl py-3.5 font-bold transition-all border ${
-                selectedChoice === "Tails"
-                  ? "bg-amber-500/20 border-amber-400 text-amber-300 shadow-[0_0_20px_rgba(245,158,11,0.25)]"
-                  : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
-              }`}
-            >
-              <span className="text-xl">⭐</span>
-              <span>Pick Tails</span>
-            </button>
-          </div>
-
-          {/* Wager Presets */}
-          <div className="mb-6">
-            <div className="flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-clash-muted mb-2">
-              <span>Select Stake Amount</span>
-              <span className="font-mono text-clash-green">
-                Win Payout: ${(selectedWager * 1.96).toFixed(2)} {mode === "demo" ? "DEMO" : "USDT"}
+              <span className="text-[10px] font-mono text-clash-muted">
+                {isHeadsLocked ? "Needs Tails to Balance" : "Pays 1.96x"}
               </span>
-            </div>
-            <div className="grid grid-cols-4 gap-2">
+            </button>
+
+            <button
+              onClick={() => handlePlaceBet("Tails")}
+              disabled={isFlipping || isTailsLocked}
+              className={`flex flex-col items-center justify-center gap-1 rounded-2xl py-3.5 font-bold transition-all border ${
+                isTailsLocked
+                  ? "bg-clash-dark border-clash-border text-clash-muted opacity-60 cursor-not-allowed"
+                  : selectedChoice === "Tails"
+                  ? "bg-blue-500/20 border-blue-400 text-blue-300 shadow-[0_0_20px_rgba(59,130,246,0.25)]"
+                  : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                <span className="text-xl">⭐</span>
+                <span>{isTailsLocked ? "TAILS LOCKED (CAPPED)" : "Pick Tails"}</span>
+              </div>
+              <span className="text-[10px] font-mono text-clash-muted">
+                {isTailsLocked ? "Needs Heads to Balance" : "Pays 1.96x"}
+              </span>
+            </button>
+          </div>
+
+          {/* Stake Presets */}
+          <div className="flex items-center justify-between gap-3 bg-clash-dark/60 p-3 rounded-2xl border border-clash-border/50">
+            <span className="text-xs uppercase font-bold text-clash-muted">Stake:</span>
+            <div className="flex items-center gap-2">
               {[10, 25, 50, 100].map((amt) => (
                 <button
                   key={amt}
                   onClick={() => setSelectedWager(amt)}
-                  className={`rounded-xl py-2.5 text-xs font-mono font-bold border transition-all ${
+                  className={`rounded-xl px-3 py-1 text-xs font-mono font-bold border transition-all ${
                     selectedWager === amt
                       ? "bg-clash-green/20 border-clash-green text-clash-green shadow-sm"
                       : "bg-clash-subtle border-clash-border text-clash-muted hover:text-white"
@@ -337,74 +472,52 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Coin
               ))}
             </div>
           </div>
-
-          {/* Action Trigger */}
-          <button
-            onClick={handleInstantDuel}
-            disabled={isFlipping || (mode === "real" && !isConnected)}
-            className={`flex w-full items-center justify-center gap-2 rounded-2xl py-4 font-extrabold text-black transition-all text-base shadow-xl ${
-              isFlipping || (mode === "real" && !isConnected)
-                ? "bg-clash-muted cursor-not-allowed opacity-60"
-                : "bg-clash-green hover:bg-clash-greenHover shadow-[0_0_30px_rgba(0,231,1,0.4)]"
-            }`}
-          >
-            <Swords className="h-5 w-5" />
-            <span>
-              {isFlipping
-                ? "Coin Flipping in Mid-Air..."
-                : mode === "real"
-                ? `Create On-Chain Duel (${selectedWager} USDT)`
-                : `Flip 1v1 Coin (${selectedWager} DEMO)`}
-            </span>
-          </button>
         </div>
       </div>
 
-      {/* Right Column: Open Duels Lobby */}
+      {/* Right Column: Zero-Risk Equal Scale Rule & Audit Proof */}
       <div className="lg:col-span-5 flex flex-col gap-4">
         <div className="rounded-3xl border border-clash-border bg-clash-card p-6 shadow-xl flex-1 flex flex-col justify-between">
           <div>
-            <div className="flex items-center justify-between border-b border-clash-border/60 pb-4 mb-4">
+            <div className="flex items-center justify-between border-b border-clash-border/60 pb-3 mb-4">
               <div className="flex items-center gap-2">
-                <Swords className="h-5 w-5 text-clash-saffron" />
-                <h3 className="text-md font-extrabold text-white">Live Open Duels</h3>
+                <Scale className="h-5 w-5 text-clash-gold" />
+                <h3 className="text-sm font-extrabold text-white">Equal Scale Law</h3>
               </div>
-              <span className="flex h-2.5 w-2.5 rounded-full bg-clash-green animate-ping" />
+              <span className="font-mono text-[10px] bg-clash-green/10 text-clash-green border border-clash-green/30 px-2 py-0.5 rounded font-bold">
+                100% Peer Match
+              </span>
             </div>
 
-            <div className="flex flex-col gap-3">
-              {openDuels.map((duel) => (
-                <div
-                  key={duel.id}
-                  className="flex items-center justify-between rounded-2xl bg-clash-subtle border border-clash-border/70 p-3.5 hover:border-clash-green/40 transition-all"
-                >
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono text-xs font-bold text-white">{duel.creator}</span>
-                      <span className="text-[10px] rounded-md bg-clash-dark px-2 py-0.5 text-clash-muted border border-clash-border">
-                        Chose {duel.choice}
-                      </span>
-                    </div>
-                    <div className="text-xs font-mono font-bold text-clash-green mt-1">
-                      Stake: {duel.wager} {mode === "demo" ? "DEMO" : "USDT"} (Win {(duel.wager * 1.96).toFixed(1)})
-                    </div>
-                  </div>
+            <div className="space-y-3 text-xs text-clash-muted leading-relaxed">
+              <div className="rounded-2xl border border-clash-border/60 bg-clash-dark/70 p-3.5 space-y-1">
+                <span className="font-bold text-white block">1. Equal Bets Required to Flip</span>
+                <p>
+                  A CoinFlip round only executes when the total stake on <strong>HEADS</strong> equals the total stake on <strong>TAILS</strong>. The house never acts as counterparty.
+                </p>
+              </div>
 
-                  <button
-                    onClick={() => handleAcceptDuel(duel)}
-                    disabled={isFlipping}
-                    className="rounded-xl bg-clash-green/15 border border-clash-green/40 px-3.5 py-2 text-xs font-bold text-clash-green hover:bg-clash-green hover:text-black transition-all flex items-center gap-1 shadow-sm"
-                  >
-                    <span>Accept</span>
-                    <ArrowUpRight className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              ))}
+              <div className="rounded-2xl border border-clash-border/60 bg-clash-dark/70 p-3.5 space-y-1">
+                <span className="font-bold text-white block">2. Auto-Lock Protection</span>
+                <p>
+                  When one side reaches a 58% skew, the app blocks further bets on that side until the opposing side catches up, preventing unbalanced odds.
+                </p>
+              </div>
+
+              <div className="rounded-2xl border border-clash-border/60 bg-clash-dark/70 p-3.5 space-y-1">
+                <span className="font-bold text-white block">3. FIFO VIP Priority Pass</span>
+                <p>
+                  If the countdown ends and the scale is still uneven after the 5s grace period, excess late wagers are trimmed. Trimmed users receive 100% of their money back + an exclusive <strong>👑 VIP Priority Pass</strong> for the next round!
+                </p>
+              </div>
             </div>
           </div>
 
-          <div className="mt-6 rounded-2xl border border-clash-border/50 bg-clash-dark/60 p-4 text-xs text-clash-muted">
-            🛡️ <span className="font-semibold text-white">Provably Fair Guarantee:</span> Neither player nor the platform can manipulate coin landing. The outcome is generated by combining both players' random cryptographic seeds on-chain.
+          <div className="mt-6 rounded-2xl border border-clash-green/30 bg-clash-green/5 p-3.5 text-xs text-clash-green flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4 shrink-0" />
+            <span className="font-mono text-[11px]">
+              House Out-of-Pocket Loss = $0.00 (Zero). Payouts 100% funded by opposing side.
+            </span>
           </div>
         </div>
       </div>

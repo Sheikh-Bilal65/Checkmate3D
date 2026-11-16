@@ -8,6 +8,7 @@ import { CoinFlipArena } from "@/components/games/CoinFlipArena";
 import { TargetCrashArena } from "@/components/games/TargetCrashArena";
 import { CricketPool } from "@/components/games/CricketPool";
 import { ScaleDuelArena } from "@/components/games/ScaleDuelArena";
+import { DebugConsole } from "@/components/DebugConsole";
 import { useClashStore } from "@/lib/store";
 import { Coins, Rocket, Trophy, Swords, Shield, Zap, Lock, Crosshair, Scale } from "lucide-react";
 
@@ -205,6 +206,9 @@ export default function Home() {
         winStreak={winStreak}
         lastWonAmount={lastWonDemoAmount}
       />
+
+      {/* Real-time Security Invariant & Debug Console */}
+      <DebugConsole />
     </div>
   );
 }
