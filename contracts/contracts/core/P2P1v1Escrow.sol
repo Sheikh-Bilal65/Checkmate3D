@@ -31,7 +31,8 @@ contract P2P1v1Escrow is Ownable2Step, ReentrancyGuard {
     enum GameType {
         CoinFlip,
         DiceDuel,
-        CryptoUpDown
+        CryptoUpDown,
+        TargetCrash
     }
 
     struct Duel {

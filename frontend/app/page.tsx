@@ -5,10 +5,10 @@ import { Navbar } from "@/components/Navbar";
 import { LiveFeed } from "@/components/LiveFeed";
 import { ConversionModal } from "@/components/ConversionModal";
 import { CoinFlipArena } from "@/components/games/CoinFlipArena";
-import { CrashRoyale } from "@/components/games/CrashRoyale";
+import { TargetCrashArena } from "@/components/games/TargetCrashArena";
 import { CricketPool } from "@/components/games/CricketPool";
 import { useClashStore } from "@/lib/store";
-import { Coins, Rocket, Trophy, Swords, Shield, Zap, Lock } from "lucide-react";
+import { Coins, Rocket, Trophy, Swords, Shield, Zap, Lock, Crosshair } from "lucide-react";
 
 export default function Home() {
   const {
@@ -47,10 +47,10 @@ export default function Home() {
           <div className="relative z-10 max-w-2xl">
             <div className="inline-flex items-center gap-1.5 rounded-full bg-clash-green/10 border border-clash-green/30 px-3 py-1 text-xs font-extrabold text-clash-green mb-3">
               <Zap className="h-3.5 w-3.5" />
-              <span>THE ZERO-BANKROLL P2P ARENA</span>
+              <span>100% PEER-TO-PEER • ZERO HOUSE MONEY RISK</span>
             </div>
             <h1 className="text-2xl sm:text-4xl font-extrabold tracking-tight text-white">
-              Don't play against a rigged house. <br />
+              No house counterparty. <br />
               <span className="text-clash-green">Duel real players</span> on the blockchain.
             </h1>
             <p className="mt-2 text-xs sm:text-sm text-clash-muted max-w-lg">
@@ -61,7 +61,7 @@ export default function Home() {
                 </span>
               ) : (
                 <span>
-                  💎 You are in <strong className="text-clash-green">Real USDT Mode</strong>. Wagers and payouts flow through decentralized non-custodial smart contracts.
+                  💎 You are in <strong className="text-clash-green">Real USDT Mode</strong>. All payouts are funded 100% by the opposing player. Zero platform counterparty risk.
                 </span>
               )}
             </p>
@@ -71,19 +71,19 @@ export default function Home() {
           <div className="mt-6 grid grid-cols-2 sm:grid-cols-4 gap-3 pt-6 border-t border-clash-border/50 text-xs">
             <div>
               <div className="text-clash-muted">House Model</div>
-              <div className="font-extrabold text-white mt-0.5">100% P2P Escrow</div>
+              <div className="font-extrabold text-clash-green mt-0.5">100% P2P Escrow</div>
             </div>
             <div>
-              <div className="text-clash-muted">Platform Rake</div>
-              <div className="font-extrabold text-clash-green mt-0.5">Strict 5.0%</div>
+              <div className="text-clash-muted">House Risk</div>
+              <div className="font-extrabold text-clash-gold mt-0.5">$0.00 (Zero Risk)</div>
             </div>
             <div>
-              <div className="text-clash-muted">Security Invariant</div>
-              <div className="font-extrabold text-white mt-0.5">Commit-Reveal</div>
+              <div className="text-clash-muted">Winner Payout</div>
+              <div className="font-extrabold text-white mt-0.5">100% Funded by Loser</div>
             </div>
             <div>
-              <div className="text-clash-muted">Anonymity</div>
-              <div className="font-extrabold text-clash-gold mt-0.5">Zero-KYC / No PII</div>
+              <div className="text-clash-muted">Platform Fee</div>
+              <div className="font-extrabold text-clash-green mt-0.5">5.0% Guaranteed Rake</div>
             </div>
           </div>
         </div>
@@ -110,8 +110,8 @@ export default function Home() {
                 : "bg-clash-card border border-clash-border text-clash-muted hover:text-white"
             }`}
           >
-            <Rocket className="h-4 w-4" />
-            <span>Crash Royale (PvP)</span>
+            <Crosshair className="h-4 w-4" />
+            <span>P2P Target Crash (Over/Under)</span>
           </button>
 
           <button
@@ -139,7 +139,7 @@ export default function Home() {
           )}
 
           {activeTab === "crash" && (
-            <CrashRoyale
+            <TargetCrashArena
               mode={mode}
               demoBalance={demoBalance}
               onDemoWin={recordDemoWin}
@@ -163,7 +163,7 @@ export default function Home() {
         <div className="mx-auto flex max-w-7xl flex-col sm:flex-row items-center justify-between gap-4 px-4 sm:px-6">
           <div className="flex items-center gap-2">
             <Lock className="h-4 w-4 text-clash-green" />
-            <span>Clash99 Decentralized Protocol • Censorship-Immune • Zero PII Stored</span>
+            <span>Clash99 Decentralized Protocol • 100% Peer-to-Peer Escrow • Zero House Risk</span>
           </div>
           <div className="flex items-center gap-4 text-[11px]">
             <span>Arbitrum One / Base L2</span>
