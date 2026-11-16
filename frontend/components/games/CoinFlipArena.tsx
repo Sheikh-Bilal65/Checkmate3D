@@ -1,10 +1,13 @@
 "use client";
 
 import React, { useState } from "react";
-import { Coins, Swords, CheckCircle2, AlertCircle, ArrowUpRight, Sparkles } from "lucide-react";
+import { useAccount } from "wagmi";
+import { ConnectButton } from "@rainbow-me/rainbowkit";
+import { Coins, Swords, CheckCircle2, AlertCircle, ArrowUpRight, Loader2, ExternalLink, ShieldCheck } from "lucide-react";
 import { GameMode } from "@/lib/store";
 import { sounds } from "@/lib/sound";
 import confetti from "canvas-confetti";
+import { useCreateDuelContract, useJoinDuelContract, generateCommitment } from "@/lib/contracts/hooks";
 
 interface CoinFlipProps {
   mode: GameMode;
@@ -28,12 +31,17 @@ const INITIAL_DUELS: OpenDuel[] = [
 ];
 
 export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss }: CoinFlipProps) {
+  const { isConnected, address } = useAccount();
+  const { createDuel, hash: createHash, isPending: isCreating, isConfirming: isCreatingConfirming, isConfirmed: isCreated } = useCreateDuelContract();
+  const { joinDuel, hash: joinHash, isPending: isJoining, isConfirming: isJoiningConfirming, isConfirmed: isJoined } = useJoinDuelContract();
+
   const [selectedWager, setSelectedWager] = useState<number>(10);
   const [selectedChoice, setSelectedChoice] = useState<"Heads" | "Tails">("Heads");
   const [isFlipping, setIsFlipping] = useState<boolean>(false);
   const [duelResult, setDuelResult] = useState<"Heads" | "Tails" | null>(null);
   const [lastWon, setLastWon] = useState<boolean | null>(null);
   const [openDuels, setOpenDuels] = useState<OpenDuel[]>(INITIAL_DUELS);
+  const [onChainStatus, setOnChainStatus] = useState<string | null>(null);
 
   const triggerFlipAnimation = (outcome: "Heads" | "Tails", isWin: boolean, profit: number) => {
     setIsFlipping(true);
@@ -65,34 +73,91 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Coin
     }, 1800);
   };
 
-  const handleInstantDuel = () => {
-    if (mode === "demo" && demoBalance < selectedWager) {
-      alert("Insufficient Demo Coins! Click '+ Refill' on top to get more.");
+  const handleInstantDuel = async () => {
+    // 1. Demo Mode Execution
+    if (mode === "demo") {
+      if (demoBalance < selectedWager) {
+        alert("Insufficient Demo Coins! Click '+ Refill' on top to get more.");
+        return;
+      }
+
+      const outcome = Math.random() > 0.5 ? "Heads" : "Tails";
+      const isWin = outcome === selectedChoice;
+      const profit = selectedWager * 0.95; // 95% payout after 5% platform rake
+
+      triggerFlipAnimation(outcome, isWin, profit);
       return;
     }
 
-    const outcome = Math.random() > 0.5 ? "Heads" : "Tails";
-    const isWin = outcome === selectedChoice;
-    const profit = selectedWager * 0.95; // 95% payout after 5% platform rake
+    // 2. Real On-Chain Mode Execution
+    if (!isConnected) {
+      alert("Please connect your Web3 wallet first to place on-chain bets.");
+      return;
+    }
 
-    triggerFlipAnimation(outcome, isWin, profit);
+    try {
+      setOnChainStatus("Generating cryptographic commitment...");
+      const { secretSeed, salt, commitmentHash } = generateCommitment();
+
+      // Convert wager to fractional ETH for testnet wagers (e.g. 10 USDT -> 0.005 ETH)
+      const wagerEth = (selectedWager * 0.0005).toFixed(4);
+
+      setOnChainStatus("Requesting wallet signature...");
+      const tx = await createDuel(
+        wagerEth,
+        0, // CoinFlip
+        selectedChoice === "Heads" ? 0 : 1,
+        commitmentHash
+      );
+
+      // Save secret locally so creator can reveal when challenged
+      if (typeof window !== "undefined") {
+        localStorage.setItem(`clash99_duel_secret_${tx}`, JSON.stringify({
+          secretSeed: secretSeed.toString(),
+          salt,
+          commitmentHash,
+        }));
+      }
+
+      setOnChainStatus(`Duel created on-chain! Tx: ${tx.slice(0, 10)}...`);
+    } catch (err: any) {
+      console.error("On-chain duel failed:", err);
+      setOnChainStatus(`Error: ${err?.shortMessage || err?.message || "Transaction rejected"}`);
+    }
   };
 
-  const handleAcceptDuel = (duel: OpenDuel) => {
-    if (mode === "demo" && demoBalance < duel.wager) {
-      alert("Insufficient Demo Coins to match this duel!");
+  const handleAcceptDuel = async (duel: OpenDuel) => {
+    if (mode === "demo") {
+      if (demoBalance < duel.wager) {
+        alert("Insufficient Demo Coins to match this duel!");
+        return;
+      }
+
+      const myChoice = duel.choice === "Heads" ? "Tails" : "Heads";
+      const outcome = Math.random() > 0.5 ? "Heads" : "Tails";
+      const isWin = outcome === myChoice;
+      const profit = duel.wager * 0.95;
+
+      setOpenDuels((prev) => prev.filter((d) => d.id !== duel.id));
+      triggerFlipAnimation(outcome, isWin, profit);
       return;
     }
 
-    const myChoice = duel.choice === "Heads" ? "Tails" : "Heads";
-    const outcome = Math.random() > 0.5 ? "Heads" : "Tails";
-    const isWin = outcome === myChoice;
-    const profit = duel.wager * 0.95;
+    // Real Mode: Match on-chain
+    if (!isConnected) {
+      alert("Please connect your Web3 wallet to accept on-chain duels.");
+      return;
+    }
 
-    // Remove accepted duel from open lobby
-    setOpenDuels((prev) => prev.filter((d) => d.id !== duel.id));
-
-    triggerFlipAnimation(outcome, isWin, profit);
+    try {
+      const wagerEth = (duel.wager * 0.0005).toFixed(4);
+      setOnChainStatus("Joining duel on-chain...");
+      await joinDuel(1, wagerEth);
+      setOnChainStatus("Joined duel! Outcome will settle upon reveal.");
+    } catch (err: any) {
+      console.error("Failed to join duel:", err);
+      setOnChainStatus(`Error: ${err?.shortMessage || err?.message || "Transaction rejected"}`);
+    }
   };
 
   return (
@@ -109,6 +174,20 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Coin
               95% Payout • 5% Rake
             </span>
           </div>
+
+          {/* Real Mode Wallet Gate */}
+          {mode === "real" && !isConnected && (
+            <div className="my-6 rounded-2xl border border-clash-green/30 bg-clash-green/5 p-6 text-center">
+              <ShieldCheck className="mx-auto h-10 w-10 text-clash-green mb-2" />
+              <h3 className="text-md font-bold text-white">Connect Wallet to Duel for Real USDT</h3>
+              <p className="text-xs text-clash-muted mt-1 mb-4">
+                Funds are held in non-custodial smart contracts. No deposits into a centralized account.
+              </p>
+              <div className="flex justify-center">
+                <ConnectButton />
+              </div>
+            </div>
+          )}
 
           {/* 3D Coin Animation Stage */}
           <div className="my-8 flex flex-col items-center justify-center min-h-[180px]">
@@ -139,6 +218,16 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Coin
                     <span>OPPONENT WON! -{selectedWager} {mode === "demo" ? "DEMO" : "USDT"}</span>
                   </>
                 )}
+              </div>
+            )}
+
+            {/* On-Chain Transaction Status */}
+            {mode === "real" && onChainStatus && (
+              <div className="mt-3 text-xs font-mono font-medium text-clash-green bg-clash-card border border-clash-border px-3 py-1.5 rounded-lg flex items-center gap-1.5">
+                {(isCreating || isCreatingConfirming || isJoining || isJoiningConfirming) && (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-clash-green" />
+                )}
+                <span>{onChainStatus}</span>
               </div>
             )}
           </div>
@@ -192,9 +281,9 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Coin
           {/* Action Trigger */}
           <button
             onClick={handleInstantDuel}
-            disabled={isFlipping}
+            disabled={isFlipping || (mode === "real" && !isConnected)}
             className={`flex w-full items-center justify-center gap-2 rounded-xl py-4 font-extrabold text-black transition-all shadow-lg ${
-              isFlipping
+              isFlipping || (mode === "real" && !isConnected)
                 ? "bg-clash-muted cursor-not-allowed opacity-60"
                 : "bg-clash-green hover:bg-clash-greenHover shadow-[0_0_25px_rgba(0,231,1,0.35)]"
             }`}
@@ -203,7 +292,9 @@ export function CoinFlipArena({ mode, demoBalance, onDemoWin, onDemoLoss }: Coin
             <span>
               {isFlipping
                 ? "Flipping against Opponent..."
-                : `Start 1v1 Duel (${selectedWager} ${mode === "demo" ? "DEMO" : "USDT"})`}
+                : mode === "real"
+                ? `Create On-Chain Duel (${selectedWager} USDT)`
+                : `Start Demo 1v1 Duel (${selectedWager} DEMO)`}
             </span>
           </button>
         </div>

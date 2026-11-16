@@ -7,6 +7,8 @@ const nextConfig = {
       fs: false,
       net: false,
       tls: false,
+      "@react-native-async-storage/async-storage": false,
+      "pino-pretty": false,
     };
 
     config.resolve.alias = {
@@ -17,6 +19,8 @@ const nextConfig = {
       "@x402/svm/exact/client": false,
       "@x402/evm": false,
       "@coinbase/cdp-sdk": false,
+      "@react-native-async-storage/async-storage": false,
+      "pino-pretty": false,
     };
 
     config.plugins.push(
