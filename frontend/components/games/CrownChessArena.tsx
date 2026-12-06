@@ -21,6 +21,7 @@ import {
   Lightbulb,
   Lock,
   Puzzle,
+  RefreshCw,
   RotateCcw,
   Share2,
   Sparkles,
@@ -31,9 +32,11 @@ import {
   Users,
   Zap,
 } from "lucide-react";
-import type { CameraPreset, ChessThemeId } from "@/components/chess/ChessBoard3D";
+import type { BoardQuality, CameraPreset, ChessThemeId } from "@/components/chess/ChessBoard3D";
+import { detectDefaultBoardQuality } from "@/components/chess/ChessBoard3D";
 import {
   classifyMoveDelta,
+  ENGINE_TIER_BUDGET_MS,
   type AiTier,
   type EngineAnalysis,
   type MoveQuality,
@@ -86,6 +89,7 @@ interface MoveLogEntry {
   blackChecks: number;
   cpBefore?: number;
   cpAfter?: number;
+  cpLoss?: number;
   quality?: MoveQuality;
 }
 
@@ -108,14 +112,18 @@ function formatClock(ms: number): string {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
-function formatEvalLabel(cp: number, mateIn?: number): string {
+// cp === null means "not evaluated yet" — the bar renders neutral and the
+// label shows an em dash instead of a fabricated +0.1.
+function formatEvalLabel(cp: number | null, mateIn?: number): string {
   if (mateIn !== undefined) return `${mateIn > 0 ? "+" : "-"}M${Math.abs(mateIn)}`;
+  if (cp === null) return "—";
   const pawns = cp / 100;
   return `${pawns >= 0 ? "+" : ""}${pawns.toFixed(1)}`;
 }
 
-function evalToWhitePercent(cp: number, mateIn?: number): number {
+function evalToWhitePercent(cp: number | null, mateIn?: number): number {
   if (mateIn !== undefined) return mateIn > 0 ? 96 : 4;
+  if (cp === null) return 50;
   const clamped = Math.max(-900, Math.min(900, cp));
   return 50 + (clamped / 900) * 44;
 }
@@ -126,6 +134,10 @@ interface CrownChessArenaProps {
   botUsername: string;
   initialMatchId?: string;
   isActive: boolean;
+  // Shop preview: a skin applied temporarily to the real 3D board without
+  // equipping it. Null = the player's equipped skin.
+  previewTheme?: ChessThemeId | null;
+  onClearPreview?: () => void;
   onProfileUpdate: (profile: PlayerProfile) => void;
   onOpenShop: (tab?: string) => void;
   onNotify: (msg: string) => void;
@@ -137,12 +149,33 @@ export function CrownChessArena({
   botUsername,
   initialMatchId,
   isActive,
+  previewTheme = null,
+  onClearPreview,
   onProfileUpdate,
   onOpenShop,
   onNotify,
 }: CrownChessArenaProps) {
   const [mode, setMode] = useState<ChessMode>(initialMatchId ? "pvp" : "play");
   const [cameraPreset, setCameraPreset] = useState<CameraPreset>("3d");
+  // 3D render quality (High / Balanced / Low), persisted locally. Default
+  // is Balanced on mobile / Telegram WebView and Low on low-end devices.
+  const [boardQuality, setBoardQuality] = useState<BoardQuality>(() => {
+    try {
+      const saved = window.localStorage.getItem("checkmate3d_board_quality");
+      if (saved === "high" || saved === "balanced" || saved === "low") return saved;
+    } catch {
+      // storage unavailable — fall through to detection
+    }
+    return detectDefaultBoardQuality();
+  });
+  const changeBoardQuality = (q: BoardQuality) => {
+    setBoardQuality(q);
+    try {
+      window.localStorage.setItem("checkmate3d_board_quality", q);
+    } catch {
+      // storage unavailable — quality still applies for this session
+    }
+  };
   const [flipped, setFlipped] = useState(false);
 
   // Play / Variants / Endgames core board state
@@ -159,7 +192,13 @@ export function CrownChessArena({
   const [blackMs, setBlackMs] = useState(TIME_PRESETS["3+2"].ms);
   const [gameResult, setGameResult] = useState<{ winner: "w" | "b" | "draw"; reason: string } | null>(null);
   const [thinking, setThinking] = useState(false);
-  const [evalState, setEvalState] = useState<{ cp: number; mateIn?: number }>({ cp: 10 });
+  const [evalState, setEvalState] = useState<{ cp: number | null; mateIn?: number }>({ cp: null });
+  // Engine health: set when the worker errors/times out. Bot play pauses
+  // while this is set (see the bot-move effect guard) until the player
+  // retries, instead of hanging on "thinking" forever.
+  const [engineError, setEngineError] = useState<string | null>(null);
+  // Post-game blunder report, filled by the game-over analysis effect.
+  const [blunderReport, setBlunderReport] = useState<{ san: string; bestSan: string; cpLoss: number }[] | null>(null);
   const [reviewIdx, setReviewIdx] = useState<number | null>(null);
   const [aiRewardBanner, setAiRewardBanner] = useState("");
   const [coachAlert, setCoachAlert] = useState("");
@@ -188,11 +227,20 @@ export function CrownChessArena({
   const [selected, setSelected] = useState<Square | null>(null);
   const [legalTargets, setLegalTargets] = useState<Square[]>([]);
   const [hintMove, setHintMove] = useState<{ from: Square; to: Square } | null>(null);
+  // Hint in flight: the button is disabled while a hint is being computed
+  // so a double-tap cannot debit two hints for one suggestion.
+  const [hintBusy, setHintBusy] = useState(false);
   const [pendingPromo, setPendingPromo] = useState<{ from: Square; to: Square } | null>(null);
   const promoDialogRef = useRef<HTMLDialogElement | null>(null);
 
   // PvP State
   const [pvpMatches, setPvpMatches] = useState<PvpMatch[]>([]);
+  // P1: 1s tick for the server PvP clocks, and bot-while-waiting state.
+  // The clocks below are derived from the server's stored whiteTimeMs /
+  // blackTimeMs minus elapsed since lastMoveAt — the client never owns
+  // the clock; claimTimeout asks the server to settle a timeout.
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [botWaitingMatchId, setBotWaitingMatchId] = useState<string | null>(null);
   const [openLobby, setOpenLobby] = useState<PvpMatch[]>([]);
   const [activePvp, setActivePvp] = useState<PvpMatch | null>(null);
   const [pvpInviteLink, setPvpInviteLink] = useState("");
@@ -204,6 +252,10 @@ export function CrownChessArena({
   const dailyPuzzle = useMemo(() => getDailyPuzzle(), []);
   const [puzzleSubMode, setPuzzleSubMode] = useState<PuzzleSubMode>("tactics");
   const [puzzleIdx, setPuzzleIdx] = useState(() => Math.max(0, CHESS_PUZZLES.findIndex((p) => p.id === dailyPuzzle.id)));
+  // Server-picked adaptive puzzle (Telegram mode only): the FEN/title come
+  // from startPuzzle with no puzzleId, so the client bundle solution is
+  // never involved. Null when browsing the daily/tactics list.
+  const [adaptivePuzzle, setAdaptivePuzzle] = useState<{ title: string; theme: string; rating: number } | null>(null);
   const currentPuzzle: ChessPuzzle = CHESS_PUZZLES[Math.max(0, puzzleIdx)] || dailyPuzzle;
   const [puzzleFen, setPuzzleFen] = useState(currentPuzzle.fen);
   const [puzzleStep, setPuzzleStep] = useState(0);
@@ -221,7 +273,11 @@ export function CrownChessArena({
   const pendingWorkerIdRef = useRef(0);
   const workerCallbacksRef = useRef(new Map<number, (res: EngineAnalysis | null) => void>());
 
-  useEffect(() => {
+  // (Re)create the engine worker. A worker failure rejects every pending
+  // request with null (so no caller hangs on "thinking"), surfaces a
+  // user-visible error, and drops the dead worker; the next call falls back
+  // to the capped main-thread search until the player retries.
+  const createEngineWorker = useCallback((): Worker | null => {
     try {
       const worker = new Worker(new URL("../../lib/chess/chessEngine.worker.ts", import.meta.url));
       worker.onmessage = (e: MessageEvent<{ id: number; result: EngineAnalysis | null }>) => {
@@ -231,15 +287,34 @@ export function CrownChessArena({
           cb(e.data.result);
         }
       };
-      workerRef.current = worker;
-      return () => {
+      const failWorker = () => {
+        workerCallbacksRef.current.forEach((cb) => cb(null));
+        workerCallbacksRef.current.clear();
+        if (workerRef.current === worker) workerRef.current = null;
+        setEngineError("Engine unavailable — tap Retry to restart it.");
         worker.terminate();
-        workerRef.current = null;
       };
+      worker.onerror = failWorker;
+      worker.onmessageerror = failWorker;
+      workerRef.current = worker;
+      return worker;
     } catch {
-      return undefined;
+      return null;
     }
   }, []);
+
+  useEffect(() => {
+    const worker = createEngineWorker();
+    return () => {
+      worker?.terminate();
+      if (workerRef.current === worker) workerRef.current = null;
+    };
+  }, [createEngineWorker]);
+
+  const retryEngine = useCallback(() => {
+    setEngineError(null);
+    createEngineWorker();
+  }, [createEngineWorker]);
 
   const runEngine = useCallback(
     (
@@ -250,11 +325,24 @@ export function CrownChessArena({
     ): Promise<EngineAnalysis | null> => {
       const worker = workerRef.current;
       if (!worker) {
-        return import("@/lib/chess/engine").then((m) => m.analyzePosition(targetFen, targetTier, targetVariant, targetChecks));
+        // Main-thread fallback: capped at the tactician budget (320ms) so
+        // a grandmaster-tier request cannot block the UI for 800ms. The
+        // search itself is identical, only the depth/time budget is lower.
+        const fallbackTier: AiTier = (ENGINE_TIER_BUDGET_MS[targetTier] ?? 320) > 320 ? "tactician" : targetTier;
+        return import("@/lib/chess/engine").then((m) => m.analyzePosition(targetFen, fallbackTier, targetVariant, targetChecks));
       }
       return new Promise((resolve) => {
         const id = ++pendingWorkerIdRef.current;
-        workerCallbacksRef.current.set(id, resolve);
+        const budgetMs = ENGINE_TIER_BUDGET_MS[targetTier] ?? 320;
+        const timer = window.setTimeout(() => {
+          workerCallbacksRef.current.delete(id);
+          setEngineError("Engine timed out — tap Retry to restart it.");
+          resolve(null);
+        }, Math.max(500, budgetMs * 2));
+        workerCallbacksRef.current.set(id, (res) => {
+          window.clearTimeout(timer);
+          resolve(res);
+        });
         worker.postMessage({ id, fen: targetFen, tier: targetTier, variant: targetVariant, checks: targetChecks });
       });
     },
@@ -370,6 +458,43 @@ export function CrownChessArena({
     };
   }, [isActive, mode, activePvp, source, refreshPvpList]);
 
+  // Tick the PvP server clocks once a second while a timed PvP game is
+  // active (the 3.5s poll refreshes the stored values underneath).
+  useEffect(() => {
+    if (mode !== "pvp" || !activePvp || activePvp.status !== "active" || activePvp.timeControlSec <= 0) return;
+    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [mode, activePvp]);
+
+  // Bot-while-waiting: while a Quick Match table is waiting, the player
+  // can play a bot game. This poll watches the waiting match; when a
+  // human joins (status active) the bot session is resigned (recorded as
+  // a loss, no reward — so no double-count) and we switch back to PvP.
+  useEffect(() => {
+    if (!botWaitingMatchId || !isActive) return;
+    const timer = window.setInterval(() => {
+      chessActionApi(source, { action: "get", matchId: botWaitingMatchId })
+        .then((res) => {
+          const m = res.match as PvpMatch | undefined;
+          if (!m) return;
+          if (m.status === "active") {
+            const sid = aiSessionIdRef.current;
+            if (sid) void chessActionApi(source, { action: "resignAi", sessionId: sid }).catch(() => undefined);
+            aiSessionIdRef.current = null;
+            setBotWaitingMatchId(null);
+            setActivePvp(m);
+            setFlipped(m.blackId === profile.userId);
+            setMode("pvp");
+            onNotify(`Matched online vs ${m.whiteId === profile.userId ? m.blackName : m.whiteName}! Bot game abandoned.`);
+          } else if (m.status === "finished" || m.status === "aborted") {
+            setBotWaitingMatchId(null);
+          }
+        })
+        .catch(() => undefined);
+    }, 3500);
+    return () => window.clearInterval(timer);
+  }, [botWaitingMatchId, isActive, source, profile.userId, onNotify]);
+
   const effectiveVariant: ChessVariant = useMemo(() => {
     if (mode === "variants") return variant;
     if (mode === "pvp" && activePvp?.variant) return activePvp.variant;
@@ -386,6 +511,23 @@ export function CrownChessArena({
   }, [mode, puzzleFen, activePvp, fen, reviewIdx, moveLog]);
 
   const activeTurn = useMemo(() => parseBoardFromFen(activeFen).turn, [activeFen]);
+
+  // Server-derived PvP clocks: stored ms minus elapsed since the server's
+  // lastMoveAt, only while it is that side's turn. Refreshed by the 3.5s
+  // poll and ticked locally for display only.
+  const pvpClock = useMemo(() => {
+    if (mode !== "pvp" || !activePvp || activePvp.status !== "active" || activePvp.timeControlSec <= 0) return null;
+    const elapsed = activePvp.lastMoveAt > 0 ? Math.max(0, nowMs - activePvp.lastMoveAt) : 0;
+    return {
+      whiteMs: Math.max(0, activePvp.whiteTimeMs - (activePvp.turn === "w" ? elapsed : 0)),
+      blackMs: Math.max(0, activePvp.blackTimeMs - (activePvp.turn === "b" ? elapsed : 0)),
+    };
+  }, [mode, activePvp, nowMs]);
+  const myPvpColor: "w" | "b" = activePvp?.whiteId === profile.userId ? "w" : "b";
+  const opponentClockOut =
+    pvpClock && activePvp && activePvp.status === "active" && activePvp.turn !== myPvpColor
+      ? (activePvp.turn === "w" ? pvpClock.whiteMs : pvpClock.blackMs) === 0
+      : false;
   const isLocalArenaMode = mode === "play" || mode === "variants" || mode === "endgames";
 
   const capturedData = useMemo(() => {
@@ -403,32 +545,32 @@ export function CrownChessArena({
     return detectOpening(moveLog.map((m) => m.san));
   }, [effectiveVariant, mode, moveLog]);
 
-  // Clocks for Play / Variants
+  // Clocks for Play / Variants — deadline-based: the deadline is fixed
+  // when the turn starts (each move re-creates the effect via `fen`) and
+  // every tick recomputes remaining = deadline - now, so drift and
+  // throttled timers cannot accumulate error. The timeout transition
+  // happens in the interval body, never inside a state updater.
+  // Hidden-tab policy: same as the server PvP clocks — backgrounding does
+  // NOT pause a timed game. A player who backgrounds the app can still
+  // flag; the clock keeps running while the tab is hidden.
   useEffect(() => {
     if (!isActive || (mode !== "play" && mode !== "variants") || timePreset === "untimed" || gameResult || moveLog.length === 0) {
       return;
     }
     const curTurn = parseBoardFromFen(fen).turn;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- deadline is
+    // intentionally captured once per turn; whiteMs/blackMs are not deps
+    // or the deadline would reset on every tick.
+    const deadline = Date.now() + (curTurn === "w" ? whiteMs : blackMs);
     const interval = window.setInterval(() => {
-      if (document.hidden) return;
-      if (curTurn === "w") {
-        setWhiteMs((prev) => {
-          if (prev <= 200) {
-            setGameResult({ winner: "b", reason: "timeout" });
-            return 0;
-          }
-          return prev - 200;
-        });
-      } else {
-        setBlackMs((prev) => {
-          if (prev <= 200) {
-            setGameResult({ winner: "w", reason: "timeout" });
-            return 0;
-          }
-          return prev - 200;
-        });
+      const remaining = Math.max(0, deadline - Date.now());
+      if (curTurn === "w") setWhiteMs(remaining);
+      else setBlackMs(remaining);
+      if (remaining <= 0) {
+        window.clearInterval(interval);
+        setGameResult({ winner: curTurn === "w" ? "b" : "w", reason: "timeout" });
       }
-    }, 200);
+    }, 250);
     return () => window.clearInterval(interval);
   }, [isActive, mode, timePreset, gameResult, fen, moveLog.length]);
 
@@ -578,7 +720,7 @@ export function CrownChessArena({
 
   // AI Bot Move Trigger
   useEffect(() => {
-    if (!isActive || !isLocalArenaMode || localPassAndPlay || gameResult || reviewIdx !== null || aiError) {
+    if (!isActive || !isLocalArenaMode || localPassAndPlay || gameResult || reviewIdx !== null || aiError || engineError) {
       setThinking(false);
       return;
     }
@@ -591,6 +733,7 @@ export function CrownChessArena({
 
     let cancelled = false;
     setThinking(true);
+    const prevEvalCp = evalState.cp;
     const tierToUse: AiTier = mode === "endgames" ? "master" : selectedBot.engineTier;
 
     const timer = window.setTimeout(async () => {
@@ -615,6 +758,15 @@ export function CrownChessArena({
           playSoundFromResult(applied.san, applied.captured, applied.inCheck, effectiveVariant);
           setFen(applied.fen);
           setChecks({ whiteChecks: applied.whiteChecks, blackChecks: applied.blackChecks });
+          // Record the bot half-move's eval drop too, so the move
+          // history, accuracy and post-game report cover both sides.
+          const botCpLoss =
+            prevEvalCp === null
+              ? undefined
+              : aiColor === "w"
+                ? Math.max(0, prevEvalCp - analysis.evalCp)
+                : Math.max(0, analysis.evalCp - prevEvalCp);
+          const botQuality = botCpLoss === undefined ? undefined : classifyMoveDelta(botCpLoss);
           setMoveLog((prev) => [
             ...prev,
             {
@@ -623,6 +775,10 @@ export function CrownChessArena({
               fenAfter: applied.fen,
               whiteChecks: applied.whiteChecks,
               blackChecks: applied.blackChecks,
+              cpBefore: prevEvalCp ?? undefined,
+              cpAfter: analysis.evalCp,
+              cpLoss: botCpLoss,
+              quality: botQuality,
             },
           ]);
           setEvalState({ cp: analysis.evalCp, mateIn: analysis.mateIn });
@@ -660,6 +816,8 @@ export function CrownChessArena({
     timePreset,
     runEngine,
     aiError,
+    engineError,
+    evalState.cp,
     reportAiMove,
   ]);
 
@@ -709,7 +867,15 @@ export function CrownChessArena({
     setGameResult(null);
     setAiRewardBanner("");
     setCoachAlert("");
-    setEvalState({ cp: 10 });
+    setBlunderReport(null);
+    // No fabricated eval: the bar starts neutral (cp null) and is seeded
+    // from a real club-tier engine eval of the starting position.
+    setEvalState({ cp: null });
+    if (nextVariant === "standard") {
+      void runEngine(startFen, "club", "standard").then((post) => {
+        if (post) setEvalState({ cp: post.evalCp, mateIn: post.mateIn });
+      });
+    }
     setWhiteMs(TIME_PRESETS[timePreset].ms);
     setBlackMs(TIME_PRESETS[timePreset].ms);
     if (opts.resetPassPlay !== undefined) setLocalPassAndPlay(opts.resetPassPlay);
@@ -755,6 +921,7 @@ export function CrownChessArena({
   const selectPuzzle = useCallback((idx: number, autoHint = false, opts: { forRush?: boolean } = {}) => {
     const safeIdx = ((idx % CHESS_PUZZLES.length) + CHESS_PUZZLES.length) % CHESS_PUZZLES.length;
     const p = CHESS_PUZZLES[safeIdx];
+    setAdaptivePuzzle(null);
     setPuzzleIdx(safeIdx);
     setPuzzleFen(p.fen);
     setPuzzleStep(0);
@@ -781,6 +948,39 @@ export function CrownChessArena({
         });
     }
   }, [source, onNotify]);
+
+  // Adaptive training puzzle: the server picks the puzzle closest to the
+  // player's stored puzzle rating (moves +25 on a solve, -15 on a miss).
+  // In local demo mode this just picks a random bundle puzzle (demo-only).
+  const selectAdaptivePuzzle = useCallback(async () => {
+    setPuzzleStep(0);
+    setPuzzleStatus("solving");
+    setPuzzleShowHintText(false);
+    setSelected(null);
+    setLegalTargets([]);
+    setHintMove(null);
+    puzzleSessionIdRef.current = null;
+    puzzleCreditRef.current = null;
+    if (source === "telegram") {
+      try {
+        const res = await chessActionApi(source, { action: "startPuzzle" });
+        puzzleSessionIdRef.current = String(res.sessionId || "");
+        if (typeof res.fen === "string" && res.fen) {
+          setPuzzleFen(res.fen);
+          setFlipped(parseBoardFromFen(res.fen).turn === "b");
+        }
+        setAdaptivePuzzle({
+          title: typeof res.title === "string" ? res.title : "Adaptive Puzzle",
+          theme: typeof res.theme === "string" ? res.theme : "",
+          rating: Number(res.puzzleDifficulty || 0),
+        });
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : "Could not start an adaptive puzzle.");
+      }
+      return;
+    }
+    selectPuzzle(Math.floor(Math.random() * CHESS_PUZZLES.length));
+  }, [source, onNotify, selectPuzzle]);
 
   const startPuzzleRush = async () => {
     rushSubmittedRef.current = false;
@@ -866,6 +1066,19 @@ export function CrownChessArena({
           void runEngine(applied.fen, "club", "standard").then((post) => {
             if (!post) return;
             setEvalState({ cp: post.evalCp, mateIn: post.mateIn });
+            // No baseline yet (eval was still null): record the eval but
+            // do not classify the move against a fabricated number.
+            if (prevEvalCp === null) {
+              setMoveLog((prev) => {
+                const copy = [...prev];
+                const idx = copy.length - 1;
+                if (idx >= 0 && copy[idx].fenAfter === applied.fen) {
+                  copy[idx] = { ...copy[idx], cpBefore: undefined, cpAfter: post.evalCp };
+                }
+                return copy;
+              });
+              return;
+            }
             const cpLoss = playerColor === "w" ? Math.max(0, prevEvalCp - post.evalCp) : Math.max(0, post.evalCp - prevEvalCp);
             const quality = classifyMoveDelta(cpLoss);
             if ((profile.coachUnlocked || profile.level >= 4) && quality === "Blunder") {
@@ -877,7 +1090,7 @@ export function CrownChessArena({
               const copy = [...prev];
               const idx = copy.length - 1;
               if (idx >= 0 && copy[idx].fenAfter === applied.fen) {
-                copy[idx] = { ...copy[idx], cpAfter: post.evalCp, quality };
+                copy[idx] = { ...copy[idx], cpBefore: prevEvalCp, cpAfter: post.evalCp, cpLoss, quality };
               }
               return copy;
             });
@@ -1045,20 +1258,12 @@ export function CrownChessArena({
         }
 
         // --- Daily & Tactics ---
-        const expectedUci = currentPuzzle.solutionUci[puzzleStep];
-        if (attemptedUci !== expectedUci) {
-          sounds.playPulseTrap();
-          setPuzzleStatus("wrong");
-          setPuzzleStreak(0);
-          return;
-        }
-
-        // The server only checks the key move (solutionUci[0]) and credits
-        // the solve from its own copy of the solution. Ask it on the key
-        // move; the local solution check above is UI feedback only and the
-        // reward comes from the server response. (Server note: multi-move
-        // puzzles are credited on the key move; the forced replies are
-        // played out locally for the animation only.)
+        // Telegram mode: the server is the ONLY judge. The client bundle
+        // solution is never consulted here — it ships in the JS bundle and
+        // could be read by a cheater. The server checks the key move
+        // against its own copy, credits the solve, and moves the stored
+        // puzzle rating (+25 solve / -15 miss). A correct key move
+        // completes the puzzle (the server credits on the key move).
         if (source === "telegram" && puzzleStep === 0 && puzzleSessionIdRef.current) {
           try {
             const r = await chessActionApi(source, { action: "solvePuzzle", sessionId: puzzleSessionIdRef.current, move: attemptedUci });
@@ -1074,6 +1279,28 @@ export function CrownChessArena({
             onNotify(err instanceof Error ? err.message : "Puzzle could not be verified by the server.");
             return;
           }
+          const res = applyVariantMove(puzzleFen, { from, to, promotion }, "standard", { whiteChecks: 0, blackChecks: 0 });
+          if (!res.ok) return;
+          playSoundFromResult(res.san, res.captured, res.inCheck, "standard");
+          setPuzzleFen(res.fen);
+          setPuzzleStep(1);
+          setPuzzleStreak((s) => s + 1);
+          sounds.playWin();
+          setPuzzleStatus("solved");
+          void confetti({ particleCount: 60, spread: 60, origin: { y: 0.65 }, colors: ["#a4eb67", "#f0c44d"] });
+          const credit = puzzleCreditRef.current;
+          onNotify(credit ? `Puzzle solved! +${credit.xpGain} XP • +${credit.coinGain} Coins` : "Puzzle solved! (No server session — no reward was recorded.)");
+          return;
+        }
+
+        // Local demo mode only: the bundle solution drives the UI (demo
+        // rewards are never synced). The Telegram path above returns first.
+        const expectedUci = currentPuzzle.solutionUci[puzzleStep];
+        if (attemptedUci !== expectedUci) {
+          sounds.playPulseTrap();
+          setPuzzleStatus("wrong");
+          setPuzzleStreak(0);
+          return;
         }
 
         const res = applyVariantMove(puzzleFen, { from, to, promotion }, "standard", { whiteChecks: 0, blackChecks: 0 });
@@ -1224,15 +1451,25 @@ export function CrownChessArena({
   );
 
   const handleUseHint = async () => {
+    // Double-charge guard: while a hint is in flight the button is
+    // disabled, so a double-tap cannot debit two hints for one suggestion.
+    if (hintBusy) return;
     if (profile.hintsBalance <= 0) {
       onOpenShop("pack_chess_hints_10");
       return;
     }
+    setHintBusy(true);
     try {
-      const res = await chessActionApi(source, { action: "useHint" });
-      if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
-
       if (mode === "puzzles") {
+        const res = await chessActionApi(source, { action: "useHint" });
+        if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
+        // Telegram puzzles: show only the hint text the server already
+        // returned — never reveal the key move from the client bundle.
+        // Local demo mode still reveals the move (demo-only).
+        if (source === "telegram") {
+          setPuzzleShowHintText(true);
+          return;
+        }
         const uci = currentPuzzle.solutionUci[puzzleStep];
         if (uci) {
           setHintMove({ from: uci.slice(0, 2) as Square, to: uci.slice(2, 4) as Square });
@@ -1241,16 +1478,25 @@ export function CrownChessArena({
         return;
       }
 
+      // Play modes: compute the hint BEFORE debiting, so an engine
+      // failure never consumes a hint. Debit only once a suggestion
+      // exists; if the debit then fails, nothing is shown.
       const analysis = await runEngine(activeFen, "master", effectiveVariant, checks);
-      if (analysis) {
-        setHintMove({
-          from: analysis.bestMoveUci.slice(0, 2) as Square,
-          to: analysis.bestMoveUci.slice(2, 4) as Square,
-        });
-        onNotify(`Coach suggests: ${analysis.bestMoveSan}`);
+      if (!analysis) {
+        onNotify("Engine unavailable — hint not used. Tap Retry on the engine banner.");
+        return;
       }
+      const res = await chessActionApi(source, { action: "useHint" });
+      if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
+      setHintMove({
+        from: analysis.bestMoveUci.slice(0, 2) as Square,
+        to: analysis.bestMoveUci.slice(2, 4) as Square,
+      });
+      onNotify(`Coach suggests: ${analysis.bestMoveSan}`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Could not load hint.");
+    } finally {
+      setHintBusy(false);
     }
   };
 
@@ -1263,7 +1509,7 @@ export function CrownChessArena({
         variant: pvpVariant,
       });
       const created = res.match as PvpMatch;
-      const link = String(res.inviteLink || buildShareLink(botUsername, `chess_${created.matchId}`));
+      const link = String(res.inviteLink || buildShareLink(botUsername, `challenge_${created.matchId}`));
       setActivePvp(created);
       setPvpInviteLink(link);
       setFlipped(false);
@@ -1287,18 +1533,82 @@ export function CrownChessArena({
         const m = res.match as PvpMatch;
         setActivePvp(m);
         setFlipped(m.blackId === profile.userId);
-        const link = String(res.inviteLink || buildShareLink(botUsername, `chess_${m.matchId}`));
+        const link = String(res.inviteLink || buildShareLink(botUsername, `challenge_${m.matchId}`));
         const isMatched = Boolean(res.matched);
         setPvpInviteLink(isMatched ? "" : link);
         onNotify(
           isMatched
             ? `Matched online vs ${m.whiteId === profile.userId ? m.blackName : m.whiteName}!`
-            : "Waiting in public lobby — share link or let another player tap Quick Match!"
+            : `Waiting in public lobby (Elo band ±${res.eloBand || 200}) — share a challenge link or play a bot while you wait!`
         );
         refreshPvpList();
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Could not join matchmaking queue.");
+    } finally {
+      setPvpBusy(false);
+    }
+  };
+
+  const handleClaimTimeout = async () => {
+    if (!activePvp) return;
+    setPvpBusy(true);
+    try {
+      const res = await chessActionApi(source, { action: "claimTimeout", matchId: activePvp.matchId });
+      if (res.match) setActivePvp(res.match as PvpMatch);
+      onNotify(res.timedOut ? "Opponent flagged on time — you win!" : "Opponent still has time on the server clock.");
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Could not claim timeout.");
+    } finally {
+      setPvpBusy(false);
+    }
+  };
+
+  const handleRematch = async (kind: "offer" | "accept" | "cancel") => {
+    if (!activePvp) return;
+    setPvpBusy(true);
+    try {
+      const action = kind === "offer" ? "offerRematch" : kind === "accept" ? "acceptRematch" : "cancelRematch";
+      const res = await chessActionApi(source, { action, matchId: activePvp.matchId });
+      if (res.match) {
+        const m = res.match as PvpMatch;
+        // acceptRematch returns the NEW match (rematchOf links it); offer /
+        // cancel return the finished match with the offer state updated.
+        setActivePvp(m);
+        if (kind === "accept") {
+          setFlipped(m.blackId === profile.userId);
+          onNotify("Rematch accepted — colours swapped, good luck!");
+        } else if (kind === "offer") {
+          onNotify("Rematch offered — opponent has 60s to accept.");
+        }
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Could not arrange a rematch.");
+    } finally {
+      setPvpBusy(false);
+    }
+  };
+
+  const handlePlayBotWhileWaiting = () => {
+    if (!activePvp || activePvp.status !== "waiting") return;
+    setBotWaitingMatchId(activePvp.matchId);
+    onNotify("Searching… playing a bot game while you wait. It ends the moment a human match is found.");
+    startBoard({ targetMode: "play", v: "standard", side: "w", resetPassPlay: false });
+  };
+
+  const handleCancelWaitingSearch = async () => {
+    if (!activePvp) return;
+    setPvpBusy(true);
+    try {
+      // resign on a waiting match aborts it and refunds the 25-coin stake
+      // once (server-side, ledger-guarded).
+      const res = await chessActionApi(source, { action: "resign", matchId: activePvp.matchId });
+      if (res.match) setActivePvp(res.match as PvpMatch);
+      setBotWaitingMatchId(null);
+      onNotify("Search cancelled — your 25-coin stake was refunded.");
+      refreshPvpList();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Could not cancel the search.");
     } finally {
       setPvpBusy(false);
     }
@@ -1353,12 +1663,48 @@ export function CrownChessArena({
     return rc ? (`${String.fromCharCode(97 + rc.c)}${8 - rc.r}` as Square) : null;
   }, [activeFen, effectiveVariant]);
 
+  // Player-only accuracy: the mover's own half-moves (both sides in
+  // pass-and-play). Bot moves are excluded — they used to inflate this.
+  // Experimental: estimated from the device's depth-2 club engine, not a
+  // master analysis. See the post-game report below.
   const accuracyPct = useMemo(() => {
-    const classified = moveLog.filter((m) => m.quality);
+    const playerMoves = moveLog.filter((m, idx) => localPassAndPlay || (playerColor === "w" ? idx % 2 === 0 : idx % 2 === 1));
+    const classified = playerMoves.filter((m) => m.quality);
     if (!classified.length) return null;
     const weights: Record<MoveQuality, number> = { Best: 100, Good: 88, Inaccuracy: 68, Mistake: 42, Blunder: 15 };
     return Math.round(classified.reduce((acc, m) => acc + weights[m.quality!], 0) / classified.length);
-  }, [moveLog]);
+  }, [moveLog, localPassAndPlay, playerColor]);
+
+  // Post-game analysis: when a standard bot/variant game ends, ask the
+  // club engine for the best move in the position before each of the
+  // player's blunders (max 3). Best-move suggestions are real engine
+  // output, not guesses; accuracy above is the experimental estimate.
+  useEffect(() => {
+    if (!gameResult || !isLocalArenaMode || effectiveVariant !== "standard") return;
+    const playerBlunders = moveLog
+      .map((m, idx) => ({ m, idx }))
+      .filter(({ idx }) => localPassAndPlay || (playerColor === "w" ? idx % 2 === 0 : idx % 2 === 1))
+      .filter(({ m }) => m.quality === "Blunder" && typeof m.cpLoss === "number")
+      .slice(0, 3);
+    if (!playerBlunders.length) {
+      setBlunderReport([]);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      const out: { san: string; bestSan: string; cpLoss: number }[] = [];
+      for (const { m, idx } of playerBlunders) {
+        const beforeFen = idx === 0 ? initialBoardFen : moveLog[idx - 1].fenAfter;
+        const analysis = await runEngine(beforeFen, "club", "standard");
+        if (cancelled) return;
+        out.push({ san: m.san, bestSan: analysis?.bestMoveSan ?? "—", cpLoss: m.cpLoss ?? 0 });
+      }
+      if (!cancelled) setBlunderReport(out);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [gameResult, isLocalArenaMode, effectiveVariant, moveLog, playerColor, localPassAndPlay, initialBoardFen, runEngine]);
 
   const statusText = useMemo(() => {
     if (mode === "puzzles") {
@@ -1624,8 +1970,9 @@ export function CrownChessArena({
           ) : (
             <div className="chess-action-pills">
               <div className="puzzle-meta">
-                <strong>{currentPuzzle.title} ({currentPuzzle.rating})</strong>
+                <strong>{adaptivePuzzle ? `${adaptivePuzzle.title} (${adaptivePuzzle.rating})` : `${currentPuzzle.title} (${currentPuzzle.rating})`}</strong>
               </div>
+              <button type="button" className="btn-ghost-sm" onClick={() => void selectAdaptivePuzzle()}>Adaptive</button>
               <span className="streak-chip">Best Rush {profile.bestPuzzleRush}</span>
               {puzzleStatus === "wrong" && (
                 <button type="button" className="btn-primary-sm" onClick={() => selectPuzzle(puzzleIdx)}>Retry</button>
@@ -1702,8 +2049,26 @@ export function CrownChessArena({
               )}
               {pvpInviteLink && activePvp.status === "waiting" && (
                 <button type="button" className="btn-volt-sm" onClick={() => shareInviteLink(pvpInviteLink)}>
-                  <Share2 size={14} aria-hidden="true" /> Send Invite
+                  <Share2 size={14} aria-hidden="true" /> Challenge Friend
                 </button>
+              )}
+              {activePvp.status === "waiting" && (
+                <>
+                  <button type="button" className="btn-primary-sm" onClick={handlePlayBotWhileWaiting} disabled={pvpBusy}>
+                    <Bot size={14} aria-hidden="true" /> Play Bot While You Wait
+                  </button>
+                  <button type="button" className="btn-ghost-sm" onClick={() => void handleCancelWaitingSearch()} disabled={pvpBusy}>
+                    Cancel Search
+                  </button>
+                </>
+              )}
+              {activePvp.status === "active" && opponentClockOut && (
+                <button type="button" className="btn-volt-sm" onClick={() => void handleClaimTimeout()} disabled={pvpBusy}>
+                  <Clock3 size={14} aria-hidden="true" /> Claim Timeout
+                </button>
+              )}
+              {activePvp.status === "active" && pvpClock && (
+                <span className="mult-pill" title="Timed game — the clock comes from the server, not your device.">Server clock</span>
               )}
               {activePvp.status === "active" && (
                 <button
@@ -1713,6 +2078,29 @@ export function CrownChessArena({
                 >
                   Resign
                 </button>
+              )}
+              {activePvp.status === "finished" && (
+                <>
+                  {activePvp.rematchOfferBy === profile.userId ? (
+                    <>
+                      <span className="mult-pill">Rematch offered — waiting for opponent (60s)</span>
+                      <button type="button" className="btn-ghost-sm" onClick={() => void handleRematch("cancel")} disabled={pvpBusy}>
+                        Cancel Offer
+                      </button>
+                    </>
+                  ) : activePvp.rematchOfferBy && activePvp.rematchOfferAt && Date.now() - activePvp.rematchOfferAt < 60000 ? (
+                    <>
+                      <span className="mult-pill">Opponent offered a rematch!</span>
+                      <button type="button" className="btn-volt-sm" onClick={() => void handleRematch("accept")} disabled={pvpBusy}>
+                        Accept Rematch
+                      </button>
+                    </>
+                  ) : (
+                    <button type="button" className="btn-volt-sm" onClick={() => void handleRematch("offer")} disabled={pvpBusy}>
+                      <RefreshCw size={14} aria-hidden="true" /> Offer Rematch
+                    </button>
+                  )}
+                </>
               )}
             </div>
           )}
@@ -1752,6 +2140,9 @@ export function CrownChessArena({
           {(mode === "play" || mode === "variants") && timePreset !== "untimed" && (
             <strong>{formatClock(flipped ? whiteMs : blackMs)}</strong>
           )}
+          {mode === "pvp" && activePvp && pvpClock && (
+            <strong title="Server clock — remaining time comes from the server.">{formatClock(flipped ? pvpClock.whiteMs : pvpClock.blackMs)}</strong>
+          )}
         </div>
 
         <div className="camera-pills" role="group" aria-label="Camera angle and tools">
@@ -1765,10 +2156,23 @@ export function CrownChessArena({
               {cam === "3d" ? "3D" : cam === "cinematic" ? "Low" : "2D"}
             </button>
           ))}
+          <span className="quality-pills" role="group" aria-label="3D quality">
+            {(["high", "balanced", "low"] as BoardQuality[]).map((q) => (
+              <button
+                key={q}
+                type="button"
+                className={boardQuality === q ? "is-active" : ""}
+                onClick={() => changeBoardQuality(q)}
+                title={q === "high" ? "High: full resolution and shadows" : q === "balanced" ? "Balanced: capped resolution, 512px shadows" : "Low: DPR 1, no antialias, basic shadows"}
+              >
+                {q === "high" ? "HQ" : q === "balanced" ? "Bal" : "Low"}
+              </button>
+            ))}
+          </span>
           <button type="button" onClick={() => setFlipped((f) => !f)} aria-label="Flip board" title="Flip board">
             <FlipHorizontal2 size={14} aria-hidden="true" />
           </button>
-          <button type="button" className="hint-pill-btn" onClick={handleUseHint} title="Use Engine Hint">
+          <button type="button" className="hint-pill-btn" onClick={handleUseHint} disabled={hintBusy} title="Use Engine Hint">
             <Lightbulb size={14} aria-hidden="true" /> {profile.hintsBalance}
           </button>
         </div>
@@ -1786,7 +2190,7 @@ export function CrownChessArena({
         <ChessBoard3D
           fen={activeFen}
           flipped={flipped}
-          theme={profile.equippedChessSkin as ChessThemeId}
+          theme={(previewTheme ?? profile.equippedChessSkin) as ChessThemeId}
           variant={effectiveVariant}
           cameraPreset={cameraPreset}
           selectedSquare={selected}
@@ -1797,6 +2201,7 @@ export function CrownChessArena({
           capturedPieces={capturedPiecesProp}
           disabled={!canMoveSide}
           isActive={isActive}
+          quality={boardQuality}
           onSquareClick={handleSquareClick}
         />
       </div>
@@ -1812,6 +2217,9 @@ export function CrownChessArena({
           </span>
           {(mode === "play" || mode === "variants") && timePreset !== "untimed" && (
             <strong>{formatClock(flipped ? blackMs : whiteMs)}</strong>
+          )}
+          {mode === "pvp" && activePvp && pvpClock && (
+            <strong title="Server clock — remaining time comes from the server.">{formatClock(flipped ? pvpClock.blackMs : pvpClock.whiteMs)}</strong>
           )}
         </div>
         <button type="button" className="btn-star-link" onClick={() => onOpenShop("chess_skin")}>
@@ -1838,6 +2246,43 @@ export function CrownChessArena({
         </div>
       )}
 
+      {/* Engine unavailable: worker error/timeout. Bot play pauses until
+          the player retries; nothing hangs on "thinking" forever. */}
+      {engineError && (
+        <div className="coach-alert-bar" role="alert">
+          <span>{engineError}</span>
+          <button type="button" className="btn-primary-sm" onClick={retryEngine}>
+            Retry Engine
+          </button>
+        </div>
+      )}
+
+      {/* Shop skin preview: the board is showing a skin the player has
+          not equipped. Nothing is bought or equipped by previewing. */}
+      {previewTheme && (
+        <div className="coach-alert-bar" role="status">
+          <span>Previewing {previewTheme.replace(/_/g, " ")} — not equipped yet.</span>
+          <button type="button" className="btn-primary-sm" onClick={() => onOpenShop("chess_skin")}>
+            Open Shop
+          </button>
+          <button type="button" className="btn-ghost-sm" onClick={() => onClearPreview?.()}>
+            Clear Preview
+          </button>
+        </div>
+      )}
+
+      {/* Bot-while-waiting banner: the Quick Match table is still waiting
+          while the player plays a bot game. */}
+      {botWaitingMatchId && mode !== "pvp" && (
+        <div className="coach-alert-bar" role="status">
+          <Bot size={14} aria-hidden="true" />
+          <span>Searching for a human opponent… playing a bot game while you wait. The bot game ends the moment a match is found.</span>
+          <button type="button" className="btn-ghost-sm" onClick={() => setBotWaitingMatchId(null)}>
+            Keep Playing Bot
+          </button>
+        </div>
+      )}
+
       {/* Status + Reward + Puzzle Hint Strip */}
       <div className="chess-status-banner" role="status" aria-live="polite">
         <div className="status-main">
@@ -1853,6 +2298,31 @@ export function CrownChessArena({
           <p className="puzzle-hint-note">{currentPuzzle.hint}</p>
         )}
       </div>
+
+      {/* Post-Game Analysis (experimental): player-only accuracy plus the
+          engine's preferred move for each blunder. Accuracy is estimated
+          from this device's depth-2 club engine, not a master analysis. */}
+      {gameResult && isLocalArenaMode && coachAnalyticsUnlocked && (
+        <div className="review-strip" aria-label="Post-game analysis">
+          <div className="review-controls">
+            <span>Post-game analysis (experimental)</span>
+            {accuracyPct !== null && <span className="accuracy-chip">Your accuracy {accuracyPct}%</span>}
+          </div>
+          {blunderReport === null ? (
+            <span className="text-muted">Analysing blunders…</span>
+          ) : blunderReport.length === 0 ? (
+            <span className="text-muted">No blunders — clean game.</span>
+          ) : (
+            <ul className="analysis-list">
+              {blunderReport.map((b) => (
+                <li key={b.san}>
+                  <strong>{b.san}</strong> lost {(b.cpLoss / 100).toFixed(1)} pawns — engine preferred <strong>{b.bestSan}</strong> instead.
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
 
       {/* Post-Game Review & Move History Stepper */}
       {isLocalArenaMode && moveLog.length > 0 && (

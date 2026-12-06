@@ -2,6 +2,7 @@ import { EndpointError } from 'sdk';
 import { getBotUsername } from '../lib/config.js';
 import { STAR_CATALOG } from '../lib/catalog.js';
 import { checkRateLimit } from '../lib/rateLimit.js';
+import { ensureSeasonXp } from '../lib/seasons.js';
 import { isInitDataVerifiable, verifyInitData } from '../lib/telegramAuth.js';
 import {
   extractDisplayName,
@@ -22,6 +23,8 @@ export default async function (input, ctx) {
   const displayName = extractDisplayName(ctx?.initData?.user);
   let row = await getOrCreatePlayer(userId, displayName);
   if (!row) throw new EndpointError('Could not load your Checkmate3D profile.');
+  // Season rollover: a new season id resets seasonXp to 0 on load.
+  row = await ensureSeasonXp(row);
 
   // Referrals use ONLY the verified start_param from verifyInitData().
   // input.startParam is never read — a client-supplied start_param is

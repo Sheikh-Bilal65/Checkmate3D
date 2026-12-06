@@ -2,6 +2,7 @@ import { db } from 'sdk';
 import { and, eq, ne, sql } from 'sdk/db';
 import { orders, players } from '../schema.js';
 import { findCatalogItem } from './catalog.js';
+import { SEASON_ID } from './config.js';
 import { getOrCreatePlayer, grantRankUnlocksIfEligible, normalizeUnlocked } from './profile.js';
 
 // Stars order expiry: a pending order lives for 1h. Older pending orders
@@ -146,6 +147,12 @@ export async function fulfillStarOrder({ orderId, userId, sku, chargeId, starsAm
     if (item.itemId === 'coach_pro') {
       patch.coachUnlocked = true;
       patch.hintsBalance = sql`${players.hintsBalance} + 10`;
+    }
+    // Season pass: recorded per-season (seasonPassSeason = current SEASON_ID)
+    // so a pass bought for S1 does not unlock a future season's premium
+    // track. The pass item itself stays in unlockedItems as a receipt.
+    if (item.itemId === 'season_pass_s1') {
+      patch.seasonPassSeason = SEASON_ID;
     }
     await db.update(players)
       .set(patch)

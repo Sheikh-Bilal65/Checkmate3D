@@ -39,7 +39,14 @@ or charge ID — leave a blank empty until it is real.
 
 - [ ] Open the Mini App from the bot (`/play`) — loads
 - [ ] Play a bot game (AI ladder) — moves validate, result pays once
-- [ ] Play a PvP quickMatch — 25-coin stake deducted, Elo-banded join
+- [ ] Play a PvP quickMatch — 25-coin stake deducted, Elo-banded join (band widens +100 per 30s waited, caps ±600)
+- [ ] Season tab — Season 1 (2026-12-07 → 2027-01-18 UTC) loads, tier progress matches server season XP, daily missions show server progress
+- [ ] Season pass — Stars purchase of `pass_season_s1` (199 Stars) grants the premium track; premium tier claims pay cosmetic items/coins only, never XP
+- [ ] Tournament tab — register free, win a rated PvP game, standings show points (win 3 / draw 1); prize claim is only after the week ends
+- [ ] Rematch — after a finished PvP game, offer + accept within 60s creates a new match with colours swapped and a fresh 25-coin stake each
+- [ ] Bot while waiting — Quick Match waiting → "Play Bot While You Wait"; when a human match is found the bot game is abandoned with no bot reward
+- [ ] PvP clocks — timed PvP shows the server clock for both sides; Claim Timeout settles only when the server says the opponent is out of time
+- [ ] Prestige — after Level 10 (5500 lifetime XP) the prestige button appears; prestiging resets level to 1 and keeps coins/Elo/items
 - [ ] Claim daily (+120 coins) — pays once per UTC day
 - [ ] Open the shop — catalog loads, XP Surge absent, VIP shows cosmetic-only
 - [ ] BackButton tested on Android: ____

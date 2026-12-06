@@ -3,6 +3,7 @@ import { and, eq, gte, sql } from 'sdk/db';
 import { minesGames, players } from '../schema.js';
 import { computeMinesMultiplier, deriveMinePositions, randomHex, sha256Hex } from '../lib/fairness.js';
 import { VAULT_FLOORS } from '../lib/progression.js';
+import { awardSeasonXp } from '../lib/seasons.js';
 import {
   computeLevel,
   extractDisplayName,
@@ -36,7 +37,11 @@ async function expireStaleMinesGame(game) {
 function applyMinesStageReward(playerRow, mineCount, safeRevealed, wager) {
   const currentStage = Number(playerRow.minesStage || 1);
   const floor = VAULT_FLOORS.find((f) => f.stage === currentStage);
-  if (floor && mineCount >= floor.minMines && safeRevealed >= floor.minSafe && wager >= floor.minWager) {
+  // P1: a floor clears by revealing `minSafe` safe gems on a board with AT
+  // MOST `maxMines` mines (minMines is kept as 0 for backwards compat).
+  // More safe reveals is a decision skill; a high mine count is no longer
+  // a lottery gate.
+  if (floor && mineCount <= Number(floor.maxMines ?? floor.minMines ?? 99) && safeRevealed >= floor.minSafe && wager >= floor.minWager) {
     return {
       stageCleared: true,
       clearedStageNumber: currentStage,
@@ -222,6 +227,7 @@ export default async function (input, ctx) {
         .returning()
         .run();
 
+      await awardSeasonXp(userId, xpGain);
       const finalPlayer = await grantRankUnlocksIfEligible(updatedPlayer.rows?.[0] || player);
       return {
         hitMine: false,
@@ -304,6 +310,7 @@ export default async function (input, ctx) {
       .returning()
       .run();
 
+    await awardSeasonXp(userId, xpGain);
     const finalPlayer = await grantRankUnlocksIfEligible(updatedPlayer.rows?.[0] || player);
     return {
       cashedOut: true,

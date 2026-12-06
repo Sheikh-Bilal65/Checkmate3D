@@ -30,6 +30,9 @@ interface OrbitCrash3DProps {
   onInspectFairness: (proof: OrbitProof) => void;
   onOpenShop: (tab?: string) => void;
   onNotify: (msg: string) => void;
+  // Called when a flight starts/ends so the tab bar can show a persistent
+  // "Flight in progress" indicator while the player is on another tab.
+  onFlightChange?: (inFlight: boolean) => void;
 }
 
 const WAGER_PRESETS = [25, 50, 100, 250];
@@ -44,6 +47,7 @@ export function OrbitCrash3D({
   onInspectFairness,
   onOpenShop,
   onNotify,
+  onFlightChange,
 }: OrbitCrash3DProps) {
   const [wager, setWager] = useState(50);
   const [autoCashout, setAutoCashout] = useState(2.0);
@@ -54,6 +58,10 @@ export function OrbitCrash3D({
   const [currentProof, setCurrentProof] = useState<OrbitProof | null>(null);
   const [resultBanner, setResultBanner] = useState("");
   const [busy, setBusy] = useState(false);
+  // WebGL failure: show the fallback panel instead of a blank canvas.
+  const [webglError, setWebglError] = useState<string | null>(null);
+  const [webglRetry, setWebglRetry] = useState(0);
+  const [orbitContextLost, setOrbitContextLost] = useState(false);
 
   const canvasWrapRef = useRef<HTMLDivElement | null>(null);
   const flightStartRef = useRef(0);
@@ -64,6 +72,13 @@ export function OrbitCrash3D({
   const autoCashoutRef = useRef(autoCashout);
   const isActiveRef = useRef(isActive);
   const skinRef = useRef(profile.equippedRocketSkin);
+  // Skin colours are applied only when the equipped skin actually changes
+  // (was re-set on every frame). Hidden-flight clock freeze bookkeeping.
+  const appliedSkinRef = useRef<string | null>(null);
+  const hiddenAtRef = useRef(0);
+  // Kick function for the render loop, set by the Three.js effect so
+  // visibility/isActive changes can restart it after it stopped.
+  const orbitKickRef = useRef<() => void>(() => {});
 
   // Orbit duel: the flight is recorded via duelOrbitProbe (crash check)
   // and duelOrbitCashout. The crash point lives server-side only — the
@@ -107,6 +122,29 @@ export function OrbitCrash3D({
       .catch(() => undefined);
   }, [source]);
 
+  // Tell the shell when a flight is in progress (tab-bar indicator).
+  useEffect(() => {
+    onFlightChange?.(phase === "flying");
+  }, [phase, onFlightChange]);
+
+  // Hidden mid-flight: freeze the flight clock while the tab is hidden
+  // (probing pauses with rAF anyway) and resume on return, so a player
+  // who backgrounds the app neither gains nor loses flight time.
+  useEffect(() => {
+    if (phase !== "flying") return;
+    const onVis = () => {
+      if (document.hidden) {
+        hiddenAtRef.current = performance.now();
+      } else if (hiddenAtRef.current > 0) {
+        flightStartRef.current += performance.now() - hiddenAtRef.current;
+        hiddenAtRef.current = 0;
+        onNotify("Flight paused while the tab was hidden — the flight clock was frozen, probing resumes.");
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, [phase, onNotify]);
+
   // Setup Three.js 3D Spacecraft & Warp Starfield
   useEffect(() => {
     const container = canvasWrapRef.current;
@@ -116,13 +154,23 @@ export function OrbitCrash3D({
     scene.background = new THREE.Color(0x06080b);
     scene.fog = new THREE.FogExp2(0x06080b, 0.045);
 
-    const w = Math.max(280, container.clientWidth);
-    const h = Math.max(220, container.clientHeight);
+    // Size from the container via ResizeObserver (which fires on observe
+    // and corrects this); the old 280x220 guess stuck when the tab mounted
+    // while hidden and the container measured 0.
+    const w = Math.max(1, container.clientWidth || 320);
+    const h = Math.max(1, container.clientHeight || 240);
     const camera = new THREE.PerspectiveCamera(48, w / h, 0.1, 100);
     camera.position.set(2.4, 1.3, 4.9);
     camera.lookAt(0, 0.3, 0);
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+      if (!renderer.getContext()) throw new Error("WebGL context is unavailable");
+    } catch (err) {
+      setWebglError(err instanceof Error ? err.message : "WebGL is unavailable on this device");
+      return undefined;
+    }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(w, h);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -216,21 +264,37 @@ export function OrbitCrash3D({
     };
 
     const resizeObserver = new ResizeObserver(() => {
-      const nw = Math.max(240, container.clientWidth);
-      const nh = Math.max(200, container.clientHeight);
+      const nw = container.clientWidth;
+      const nh = container.clientHeight;
+      if (nw <= 0 || nh <= 0) return;
       camera.aspect = nw / nh;
       camera.updateProjectionMatrix();
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
       renderer.setSize(nw, nh);
     });
     resizeObserver.observe(container);
 
+    // Render loop: runs ONLY while the tab is active and visible. When
+    // hidden/inactive it stops scheduling (no 60fps idle spin) and is
+    // restarted by orbitKickRef when the tab becomes visible/active again.
     let rafId = 0;
+    let rafRunning = false;
     const loop = (t: number) => {
-      rafId = window.requestAnimationFrame(loop);
+      rafRunning = false;
       const state = threeStateRef.current;
       if (!state || !isActiveRef.current || document.hidden) return;
 
+      const keepGoing = () => {
+        if (!rafRunning && isActiveRef.current && !document.hidden) {
+          rafRunning = true;
+          rafId = window.requestAnimationFrame(loop);
+        }
+      };
+
+      // Skin colours: apply only when the equipped skin changed.
       const curSkin = skinRef.current;
+      if (appliedSkinRef.current !== curSkin) {
+        appliedSkinRef.current = curSkin;
       if (curSkin === "aurora_ion") {
         state.hullMat.color.setHex(0x132a23);
         state.trimMat.color.setHex(0x34d399);
@@ -252,8 +316,12 @@ export function OrbitCrash3D({
         state.flameMat.color.setHex(0xa4eb67);
         engineGlow.color.setHex(0xa4eb67);
       }
+      }
 
-      const speedFactor = phaseRef.current === "flying" ? 0.08 + Math.min(0.38, (multRef.current - 1) * 0.06) : 0.018;
+      // Star warp: only while flying. Idle stars stay static (no per-frame
+      // buffer churn while the rocket just bobs).
+      const speedFactor = phaseRef.current === "flying" ? 0.08 + Math.min(0.38, (multRef.current - 1) * 0.06) : 0;
+      if (speedFactor > 0) {
       const posArr = starGeo.attributes.position.array as Float32Array;
       for (let i = 0; i < starCount; i += 1) {
         posArr[i * 3 + 1] -= speedFactor;
@@ -264,6 +332,7 @@ export function OrbitCrash3D({
         }
       }
       starGeo.attributes.position.needsUpdate = true;
+      }
 
       if (phaseRef.current === "flying") {
         state.rocket.visible = true;
@@ -292,12 +361,38 @@ export function OrbitCrash3D({
       }
 
       renderer.render(scene, camera);
+      keepGoing();
     };
 
-    rafId = window.requestAnimationFrame(loop);
+    const kickLoop = () => {
+      if (!rafRunning && isActiveRef.current && !document.hidden) {
+        rafRunning = true;
+        rafId = window.requestAnimationFrame(loop);
+      }
+    };
+    orbitKickRef.current = kickLoop;
+    const onVisKick = () => {
+      if (!document.hidden) kickLoop();
+    };
+    document.addEventListener("visibilitychange", onVisKick);
+    const onCtxLost = (e: Event) => {
+      e.preventDefault();
+      setOrbitContextLost(true);
+    };
+    const onCtxRestored = () => {
+      setOrbitContextLost(false);
+      kickLoop();
+    };
+    renderer.domElement.addEventListener("webglcontextlost", onCtxLost);
+    renderer.domElement.addEventListener("webglcontextrestored", onCtxRestored);
+    kickLoop();
 
     return () => {
       window.cancelAnimationFrame(rafId);
+      rafRunning = false;
+      document.removeEventListener("visibilitychange", onVisKick);
+      renderer.domElement.removeEventListener("webglcontextlost", onCtxLost);
+      renderer.domElement.removeEventListener("webglcontextrestored", onCtxRestored);
       resizeObserver.disconnect();
       body.geometry.dispose();
       nose.geometry.dispose();
@@ -315,10 +410,16 @@ export function OrbitCrash3D({
       starGeo.dispose();
       starMat.dispose();
       renderer.dispose();
+      renderer.forceContextLoss();
       if (renderer.domElement.parentNode === container) container.removeChild(renderer.domElement);
       threeStateRef.current = null;
     };
-  }, []);
+  }, [webglRetry]);
+
+  // Restart the render loop when the tab becomes active again.
+  useEffect(() => {
+    orbitKickRef.current();
+  }, [isActive, phase]);
 
   const settleCashout = useCallback(async (atMultiplier: number) => {
     const rId = activeRoundRef.current;
@@ -331,7 +432,8 @@ export function OrbitCrash3D({
     const duel = duelFlightRef.current ? activeDuelRef.current : null;
     if (duel) {
       try {
-        const res = await arenaDuelApi(source, { action: "duelOrbitCashout", duelId: duel.duelId, cashoutMultiplier: atMultiplier });
+        const elapsedSec = Math.max(0, (performance.now() - flightStartRef.current) / 1000);
+        const res = await arenaDuelApi(source, { action: "duelOrbitCashout", duelId: duel.duelId, cashoutMultiplier: atMultiplier, elapsedSec });
         if (res.duel) setActiveDuel(res.duel as ArcadeDuel);
         const score = Number(res.score || 0);
         setDuelFlight(false);
@@ -359,11 +461,16 @@ export function OrbitCrash3D({
       settlingRef.current = false;
       return;
     }
+    // elapsedSec lets the server judge the cashout on flight time, not on
+    // the client's displayed number (which a modified client could lie
+    // about). The crash point shown on a loss is the server's own value.
+    const elapsedSec = Math.max(0, (performance.now() - flightStartRef.current) / 1000);
     try {
       const res = await orbitActionApi(source, {
         action: "settle",
         roundId: rId,
         cashoutMultiplier: atMultiplier,
+        elapsedSec,
       });
       if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
       const won = Boolean(res.won);
@@ -430,14 +537,17 @@ export function OrbitCrash3D({
         return;
       }
 
-      // Probe server periodically without ever disclosing crashMultiplier prematurely
-      if (now - lastProbeAt > 520 && !settlingRef.current) {
+      // Probe the server every ~130ms (was 520ms) with the elapsed
+      // flight time, so the server judges the crash on elapsed time, not
+      // on the client's displayed number. The crash point itself is never
+      // disclosed to the client before it happens.
+      if (now - lastProbeAt > 130 && !settlingRef.current) {
         lastProbeAt = now;
         const duel = duelFlightRef.current ? activeDuelRef.current : null;
         if (duel) {
           // Duel flight: the server checks the live multiplier against its
           // stored crash point and ends the duel run on a crash.
-          arenaDuelApi(source, { action: "duelOrbitProbe", duelId: duel.duelId, currentMultiplier: curMult })
+          arenaDuelApi(source, { action: "duelOrbitProbe", duelId: duel.duelId, currentMultiplier: curMult, elapsedSec })
             .then((res) => {
               if (res.crashed && phaseRef.current === "flying") {
                 if (res.duel) setActiveDuel(res.duel as ArcadeDuel);
@@ -451,7 +561,7 @@ export function OrbitCrash3D({
             .catch(() => undefined);
         } else if (activeRoundRef.current) {
           const rId = activeRoundRef.current;
-          orbitActionApi(source, { action: "probe", roundId: rId, currentMultiplier: curMult })
+          orbitActionApi(source, { action: "probe", roundId: rId, currentMultiplier: curMult, elapsedSec })
             .then((res) => {
               if (res.crashed && activeRoundRef.current === rId && phaseRef.current === "flying") {
                 activeRoundRef.current = null;
@@ -558,7 +668,7 @@ export function OrbitCrash3D({
           <>
             <span>
               <Target size={14} className="text-volt" aria-hidden="true" />
-              <strong>Sector {curSector.stage}: {curSector.name}</strong> — Stake &ge; <strong>{curSector.minWager ?? 25}</strong> &amp; cash out &ge; <strong>{curSector.targetMult.toFixed(2)}x</strong> for <strong>+{curSector.coins} Coins &amp; +{curSector.xp} XP</strong>
+              <strong>Sector {curSector.stage}: {curSector.name}</strong> — Stake &ge; <strong>{curSector.minWager ?? 25}</strong> &amp; cash out &ge; <strong>{curSector.clearAt.toFixed(2)}x</strong>{curSector.clearsNeeded > 1 ? ` × ${curSector.clearsNeeded} times` : ""} for <strong>+{curSector.coins} Coins &amp; +{curSector.xp} XP</strong>
               {curSector.unlockItem === "aurora_ion" ? " + Free Aurora Ship!" : ""}
             </span>
             <button
@@ -566,11 +676,11 @@ export function OrbitCrash3D({
               className="btn-ghost-xs"
               disabled={phase === "flying"}
               onClick={() => {
-                setAutoCashout(curSector.targetMult);
+                setAutoCashout(curSector.clearAt);
                 if (curSector.minWager && wager < curSector.minWager) setWager(curSector.minWager);
               }}
             >
-              Set {curSector.targetMult.toFixed(2)}x
+              Set {curSector.clearAt.toFixed(2)}x
             </button>
           </>
         ) : (
@@ -593,7 +703,28 @@ export function OrbitCrash3D({
 
       {/* 3D Rocket Canvas Stage */}
       <div className="orbit-stage">
-        <div ref={canvasWrapRef} className="orbit-3d-canvas" />
+        {webglError ? (
+          <div className="orbit-3d-fallback" role="alert">
+            <p>3D rocket unavailable ({webglError}). Flights still work — the multiplier and cash-out run on the server.</p>
+            <button
+              type="button"
+              className="btn-primary-sm"
+              onClick={() => {
+                setWebglError(null);
+                setWebglRetry((n) => n + 1);
+              }}
+            >
+              Retry 3D Rocket
+            </button>
+          </div>
+        ) : (
+          <div ref={canvasWrapRef} className="orbit-3d-canvas" />
+        )}
+        {orbitContextLost && !webglError && (
+          <div className="orbit-context-lost" role="alert">
+            3D context lost — the flight continues on the server; tap Retry 3D Rocket to restore the view.
+          </div>
+        )}
         <div className={`orbit-hud-overlay phase-${phase}`}>
           <span className="orbit-hud-label">
             {phase === "flying" ? "ALTITUDE MULTIPLIER" : phase === "crashed" ? "HULL BREACH" : phase === "cashed" ? "ORBIT SECURED" : "READY FOR IGNITION"}
@@ -672,6 +803,7 @@ export function OrbitCrash3D({
       </div>
 
       <OnlineDuelPanel
+        isActive={isActive}
         source={source}
         gameType="orbit"
         profile={profile}

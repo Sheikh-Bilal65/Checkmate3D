@@ -2,6 +2,7 @@ import { db, EndpointError } from 'sdk';
 import { and, eq, lt, ne, sql } from 'sdk/db';
 import { players, rewardLedger } from '../schema.js';
 import { DEFAULT_UNLOCKED } from './catalog.js';
+import { SEASON_ID } from './config.js';
 import { isInitDataVerifiable, verifyInitData } from './telegramAuth.js';
 
 export const LEVEL_THRESHOLDS = [
@@ -350,6 +351,10 @@ export function publicProfile(row, today = utcDay()) {
     bio: row.bio || '',
     totalXp: row.totalXp,
     level,
+    prestige: Number(row.prestige || 0),
+    seasonXp: Number(row.seasonXp || 0),
+    seasonPass: Boolean(row.seasonPassSeason) && String(row.seasonPassSeason || '') === SEASON_ID,
+    tournamentWins: Number(row.tournamentWins || 0),
     totalRuns: row.totalRuns,
     dailyStreak: row.dailyStreak,
     lastDailyDay: row.lastDailyDay || null,

@@ -46,7 +46,7 @@ export function MasteryPanel({
           <span className="arena-kicker">XP Powers Real Perks &amp; Skins Across Every Game</span>
           <h2>Quests &amp; Mastery Unlocks</h2>
         </div>
-        <span className="accuracy-chip">Lv.{profile.level} · {profile.totalXp} XP</span>
+        <span className="accuracy-chip">Lv.{profile.level} · {profile.totalXp} XP{profile.prestige > 0 ? ` · Prestige ${profile.prestige}` : ""}{profile.tournamentWins > 0 ? ` · ${profile.tournamentWins} Tourney Win${profile.tournamentWins > 1 ? "s" : ""}` : ""}</span>
       </div>
 
       {/* Level Progress Strip */}

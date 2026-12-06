@@ -11,6 +11,7 @@ import {
   utcDay,
   yesterdayUtcDay,
 } from '../lib/profile.js';
+import { awardSeasonXp } from '../lib/seasons.js';
 
 const DAILY_XP = 30;
 const DAILY_COINS = 120;
@@ -51,6 +52,7 @@ export default async function (_input, ctx) {
 
   const updatedRow = update.rows?.[0] ?? await getOrCreatePlayer(userId);
   if (!updatedRow) throw new EndpointError('Could not save your daily run.');
+  if (update.rowsAffected > 0) await awardSeasonXp(userId, DAILY_XP);
   const finalRow = await grantRankUnlocksIfEligible(updatedRow);
 
   return {

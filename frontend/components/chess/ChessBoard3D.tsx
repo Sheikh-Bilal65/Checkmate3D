@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import * as THREE from "three";
 import type { Color, PieceSymbol, Square } from "chess.js";
 import type { ChessSkinId, ChessVariant } from "@/lib/telegram";
@@ -8,6 +8,36 @@ import { parseBoardFromFen } from "@/lib/chess/variants";
 
 export type ChessThemeId = ChessSkinId;
 export type CameraPreset = "3d" | "top" | "cinematic";
+
+// Render quality: High (full DPR/shadows), Balanced (capped DPR, 512px
+// shadows), Low (DPR 1, no antialias, basic shadows, low-power GPU).
+// Persisted by the caller in localStorage under
+// "checkmate3d_board_quality"; the default is Balanced on mobile /
+// Telegram WebView and Low on low-end devices.
+export type BoardQuality = "high" | "balanced" | "low";
+
+export function detectDefaultBoardQuality(): BoardQuality {
+  if (typeof window === "undefined") return "balanced";
+  const ua = navigator.userAgent || "";
+  const isTelegram =
+    Boolean((window as unknown as { Telegram?: { WebApp?: unknown } }).Telegram?.WebApp) || /Telegram/i.test(ua);
+  const smallScreen = Math.min(window.innerWidth, window.innerHeight) < 480;
+  const lowEnd =
+    (navigator.hardwareConcurrency ?? 8) <= 4 ||
+    ((navigator as unknown as { deviceMemory?: number }).deviceMemory ?? 8) <= 4;
+  if (lowEnd) return "low";
+  if (isTelegram || smallScreen) return "balanced";
+  return "high";
+}
+
+const QUALITY_SETTINGS: Record<
+  BoardQuality,
+  { dprCap: number; antialias: boolean; shadowSize: number; shadowType: THREE.ShadowMapType; powerPreference: "high-performance" | "low-power" }
+> = {
+  high: { dprCap: 2, antialias: true, shadowSize: 1024, shadowType: THREE.PCFSoftShadowMap, powerPreference: "high-performance" },
+  balanced: { dprCap: 1.5, antialias: true, shadowSize: 512, shadowType: THREE.PCFSoftShadowMap, powerPreference: "high-performance" },
+  low: { dprCap: 1, antialias: false, shadowSize: 512, shadowType: THREE.BasicShadowMap, powerPreference: "low-power" },
+};
 
 interface ChessBoard3DProps {
   fen: string;
@@ -23,6 +53,7 @@ interface ChessBoard3DProps {
   capturedPieces?: { white: PieceSymbol[]; black: PieceSymbol[] };
   disabled?: boolean;
   isActive?: boolean;
+  quality?: BoardQuality;
   onSquareClick: (sq: Square) => void;
 }
 
@@ -272,7 +303,9 @@ function makeCoordTexture(label: string, color: string): THREE.CanvasTexture {
   return tex;
 }
 
-function createStudioEnvironment(renderer: THREE.WebGLRenderer): THREE.Texture {
+// Studio environment, tinted toward the theme accent so a skin change
+// re-lights the pieces (the old env is disposed by the caller).
+function createStudioEnvironment(renderer: THREE.WebGLRenderer, accentHex?: number): THREE.Texture {
   const pmrem = new THREE.PMREMGenerator(renderer);
   pmrem.compileEquirectangularShader();
   const envScene = new THREE.Scene();
@@ -283,7 +316,11 @@ function createStudioEnvironment(renderer: THREE.WebGLRenderer): THREE.Texture {
   topBox.rotation.x = Math.PI / 2;
   envScene.add(topBox);
 
-  const warmSide = new THREE.Mesh(new THREE.PlaneGeometry(10, 8), new THREE.MeshBasicMaterial({ color: 0xffe4be, side: THREE.DoubleSide }));
+  const warmColor =
+    accentHex === undefined
+      ? new THREE.Color(0xffe4be)
+      : new THREE.Color(0xffe4be).lerp(new THREE.Color(accentHex), 0.45);
+  const warmSide = new THREE.Mesh(new THREE.PlaneGeometry(10, 8), new THREE.MeshBasicMaterial({ color: warmColor, side: THREE.DoubleSide }));
   warmSide.position.set(10, 5, 4);
   warmSide.lookAt(0, 0, 0);
   envScene.add(warmSide);
@@ -564,8 +601,16 @@ export function ChessBoard3D({
   capturedPieces,
   disabled = false,
   isActive = true,
+  quality = "balanced",
   onSquareClick,
 }: ChessBoard3DProps) {
+  // WebGL failure / context-loss UI state. webglError renders the 2D
+  // fallback below; contextLost shows a "tap to reload board" overlay.
+  const [webglError, setWebglError] = useState<string | null>(null);
+  const [contextLost, setContextLost] = useState(false);
+  const [webglRetry, setWebglRetry] = useState(0);
+  // Keyboard navigation focus square (arrow keys + Enter, see onKeyDown).
+  const [focusSquare, setFocusSquare] = useState<Square | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const onSquareClickRef = useRef(onSquareClick);
   const disabledRef = useRef(disabled);
@@ -610,6 +655,17 @@ export function ChessBoard3D({
       targetDist: number;
     };
     themeSpec: ThemeSpec;
+    rimLight: THREE.PointLight;
+    coordMats: THREE.MeshBasicMaterial[];
+    coordLabels: string[];
+    dotMat: THREE.MeshBasicMaterial;
+    ringMat: THREE.MeshBasicMaterial;
+    selBorderMat: THREE.MeshBasicMaterial;
+    focusBorderGroup: THREE.Group;
+    lightTex: THREE.CanvasTexture;
+    darkTex: THREE.CanvasTexture;
+    prevBoard: ReturnType<typeof parseBoardFromFen>["board"] | null;
+    prevCapturedSig: string;
     lightMat: THREE.MeshStandardMaterial;
     darkMat: THREE.MeshStandardMaterial;
     whitePieceMat: THREE.MeshStandardMaterial;
@@ -640,12 +696,22 @@ export function ChessBoard3D({
     const height = Math.max(300, container.clientHeight);
     const camera = new THREE.PerspectiveCamera(38, width / height, 0.1, 60);
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    // WebGL failure: if the renderer cannot be created (blocked WebGL,
+    // no GPU, headless env), show the 2D fallback instead of crashing.
+    const qSettings = QUALITY_SETTINGS[quality] ?? QUALITY_SETTINGS.balanced;
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: qSettings.antialias, powerPreference: qSettings.powerPreference });
+      if (!renderer.getContext()) throw new Error("WebGL context is unavailable");
+    } catch (err) {
+      setWebglError(err instanceof Error ? err.message : "WebGL is unavailable on this device");
+      return undefined;
+    }
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, qSettings.dprCap));
     renderer.setSize(width, height);
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.autoUpdate = false; // Update shadow map strictly when board/pieces change!
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.type = qSettings.shadowType;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.08;
     renderer.domElement.style.display = "block";
@@ -654,7 +720,7 @@ export function ChessBoard3D({
     renderer.domElement.style.touchAction = "none";
     container.appendChild(renderer.domElement);
 
-    const envTex = createStudioEnvironment(renderer);
+    const envTex = createStudioEnvironment(renderer, spec.accentColor);
     scene.environment = envTex;
     scene.environmentIntensity = 0.78;
 
@@ -664,7 +730,7 @@ export function ChessBoard3D({
     const keyLight = new THREE.DirectionalLight(0xfff5e4, 1.9);
     keyLight.position.set(5.5, 11.5, 6.5);
     keyLight.castShadow = true;
-    keyLight.shadow.mapSize.set(1024, 1024);
+    keyLight.shadow.mapSize.set(qSettings.shadowSize, qSettings.shadowSize);
     keyLight.shadow.camera.near = 2;
     keyLight.shadow.camera.far = 28;
     keyLight.shadow.camera.left = -6;
@@ -784,9 +850,10 @@ export function ChessBoard3D({
     const kothLayer = new THREE.Group();
     const particleLayer = new THREE.Group();
 
-    // Thin Purple Square Selection Border (flat around selected square edge — zero piece jumping!)
+    // Thin selection border in the theme accent colour (was hardcoded
+    // purple 0xa855f7; now follows the paid skin — see theme effect).
     const selBorderGroup = new THREE.Group();
-    const selBorderMat = new THREE.MeshBasicMaterial({ color: 0xa855f7 });
+    const selBorderMat = new THREE.MeshBasicMaterial({ color: spec.accentColor });
     const barHGeo = new THREE.BoxGeometry(0.95, 0.012, 0.042);
     const barVGeo = new THREE.BoxGeometry(0.042, 0.012, 0.95);
     const topBar = new THREE.Mesh(barHGeo, selBorderMat);
@@ -799,6 +866,23 @@ export function ChessBoard3D({
     rightBar.position.set(0.454, 0.008, 0);
     selBorderGroup.add(topBar, botBar, leftBar, rightBar);
     selBorderGroup.visible = false;
+
+    // Keyboard focus ring: a second, slightly larger border in the theme
+    // accent, shown only while navigating with arrow keys.
+    const focusBorderMat = new THREE.MeshBasicMaterial({ color: spec.accentColor, transparent: true, opacity: 0.9 });
+    const focusBorderGroup = new THREE.Group();
+    const focusBarHGeo = new THREE.BoxGeometry(1.0, 0.014, 0.05);
+    const focusBarVGeo = new THREE.BoxGeometry(0.05, 0.014, 1.0);
+    const fTop = new THREE.Mesh(focusBarHGeo, focusBorderMat);
+    fTop.position.set(0, 0.01, -0.48);
+    const fBot = new THREE.Mesh(focusBarHGeo, focusBorderMat);
+    fBot.position.set(0, 0.01, 0.48);
+    const fLeft = new THREE.Mesh(focusBarVGeo, focusBorderMat);
+    fLeft.position.set(-0.48, 0.01, 0);
+    const fRight = new THREE.Mesh(focusBarVGeo, focusBorderMat);
+    fRight.position.set(0.48, 0.01, 0);
+    focusBorderGroup.add(fTop, fBot, fLeft, fRight);
+    focusBorderGroup.visible = false;
 
     // Pooled legal move dot / capture ring meshes (32 each — zero per-click GPU allocs!)
     const dotGeo = new THREE.CylinderGeometry(0.13, 0.13, 0.024, 20);
@@ -823,7 +907,7 @@ export function ChessBoard3D({
     const sparkGeo = new THREE.OctahedronGeometry(0.06, 0);
     const sparkMat = new THREE.MeshBasicMaterial({ color: spec.accentColor });
 
-    boardGroup.add(pieceLayer, capturedLayer, markerLayer, kothLayer, particleLayer, selBorderGroup);
+    boardGroup.add(pieceLayer, capturedLayer, markerLayer, kothLayer, particleLayer, selBorderGroup, focusBorderGroup);
 
     const geomBank = buildSharedPieceGeometryBank();
 
@@ -950,6 +1034,17 @@ export function ChessBoard3D({
         targetDist: initialDist,
       },
       themeSpec: spec,
+      rimLight,
+      coordMats,
+      coordLabels: ["A", "8", "B", "7", "C", "6", "D", "5", "E", "4", "F", "3", "G", "2", "H", "1"],
+      dotMat,
+      ringMat,
+      selBorderMat,
+      focusBorderGroup,
+      lightTex,
+      darkTex,
+      prevBoard: null,
+      prevCapturedSig: "",
       lightMat,
       darkMat,
       whitePieceMat,
@@ -1031,6 +1126,9 @@ export function ChessBoard3D({
       const h = Math.max(240, container.clientHeight);
       sceneRefs.current.camera.aspect = w / h;
       sceneRefs.current.camera.updateProjectionMatrix();
+      // Re-read devicePixelRatio on every resize (zoom / display change /
+      // moving the window between screens) — setSize alone never did.
+      sceneRefs.current.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, qSettings.dprCap));
       sceneRefs.current.renderer.setSize(w, h);
       sceneRefs.current.scheduleFrame();
     });
@@ -1047,12 +1145,22 @@ export function ChessBoard3D({
       sceneRefs.current.pausedByVisibility = Boolean(ev.skipped) || document.hidden;
       if (!ev.skipped && sceneRefs.current.isActive) sceneRefs.current.scheduleFrame();
     };
+    // Context loss: the canvas goes blank. Show the "tap to reload"
+    // overlay (rendered by the component) until the context is restored.
     const onContextLost = (e: Event) => {
       e.preventDefault();
+      setContextLost(true);
+    };
+    const onContextRestored = () => {
+      setContextLost(false);
+      if (!sceneRefs.current) return;
+      sceneRefs.current.needsShadowUpdate = true;
+      sceneRefs.current.scheduleFrame();
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     container.addEventListener("contentvisibilityautostatechange", onContentVisibility);
     renderer.domElement.addEventListener("webglcontextlost", onContextLost);
+    renderer.domElement.addEventListener("webglcontextrestored", onContextRestored);
 
     scheduleFrame();
 
@@ -1062,6 +1170,7 @@ export function ChessBoard3D({
       document.removeEventListener("visibilitychange", onVisibilityChange);
       container.removeEventListener("contentvisibilityautostatechange", onContentVisibility);
       renderer.domElement.removeEventListener("webglcontextlost", onContextLost);
+      renderer.domElement.removeEventListener("webglcontextrestored", onContextRestored);
       renderer.domElement.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
@@ -1077,6 +1186,8 @@ export function ChessBoard3D({
       dotGeo.dispose();
       ringGeo.dispose();
       sparkGeo.dispose();
+      focusBarHGeo.dispose();
+      focusBarVGeo.dispose();
 
       frameMat.dispose();
       rimMat.dispose();
@@ -1092,16 +1203,20 @@ export function ChessBoard3D({
       ringMat.dispose();
       sparkMat.dispose();
       coordMats.forEach((m) => m.dispose());
+      focusBorderMat.dispose();
       squareMaterials.forEach(({ base }) => base.dispose());
       texturesToDispose.forEach((t) => t.dispose());
       envTex.dispose();
       renderer.dispose();
+      // Release the GL context for real — dispose() alone can leave the
+      // context (and its GPU memory) alive in some browsers.
+      renderer.forceContextLoss();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
       }
       sceneRefs.current = null;
     };
-  }, []);
+  }, [quality, webglRetry]);
 
   useEffect(() => {
     const ctx = sceneRefs.current;
@@ -1143,20 +1258,47 @@ export function ChessBoard3D({
     ctx.scheduleFrame();
   }, [flipped, cameraPreset]);
 
+  // Theme change: a paid skin must fully apply. The old square maps are
+  // disposed before reassigning (they used to accumulate in
+  // texturesToDispose forever), and the rim light, environment, coordinate
+  // labels, move dots, sparks and selection border all follow the theme.
+  // Keyboard focus ring: show the focus border on the focused square.
+  useEffect(() => {
+    const ctx = sceneRefs.current;
+    if (!ctx) return;
+    if (focusSquare) {
+      const pos = squareToWorld(focusSquare);
+      ctx.focusBorderGroup.position.set(pos.x, 0, pos.z);
+      ctx.focusBorderGroup.visible = true;
+    } else {
+      ctx.focusBorderGroup.visible = false;
+    }
+    ctx.scheduleFrame();
+  }, [focusSquare]);
+
   useEffect(() => {
     const ctx = sceneRefs.current;
     if (!ctx) return;
     const spec = THEMES[theme] || THEMES.obsidian_volt;
+    if (ctx.themeSpec === spec) return; // already applied at creation
     ctx.themeSpec = spec;
     ctx.scene.background = new THREE.Color(spec.bg);
     ctx.frameMat.color.setHex(spec.frameColor);
     ctx.rimMat.color.setHex(spec.rimColor);
     ctx.rimMat.emissive.setHex(spec.rimColor);
+    ctx.rimLight.color.setHex(spec.rimColor);
     ctx.feltMat.color.setHex(spec.feltHex);
     ctx.collarMat.color.setHex(spec.collarHex);
 
+    // Square maps: one shared map per colour; dispose the old ones first
+    // and drop them from texturesToDispose instead of accumulating.
+    const oldLightTex = ctx.lightTex;
+    const oldDarkTex = ctx.darkTex;
     const lightTex = makeSquareTexture(spec.lightHex, spec.grainHex, spec.textureKind);
     const darkTex = makeSquareTexture(spec.darkHex, spec.grainHex, spec.textureKind);
+    ctx.lightTex = lightTex;
+    ctx.darkTex = darkTex;
+    ctx.texturesToDispose = ctx.texturesToDispose.filter((tex) => tex !== oldLightTex && tex !== oldDarkTex);
     ctx.texturesToDispose.push(lightTex, darkTex);
     ctx.lightMat.map = lightTex;
     ctx.lightMat.needsUpdate = true;
@@ -1167,6 +1309,31 @@ export function ChessBoard3D({
       base.map = isLight ? lightTex : darkTex;
       base.needsUpdate = true;
     });
+    oldLightTex.dispose();
+    oldDarkTex.dispose();
+
+    // Environment: rebuild tinted to the new accent, dispose the old one.
+    const oldEnv = ctx.envTex;
+    const nextEnv = createStudioEnvironment(ctx.renderer, spec.accentColor);
+    ctx.scene.environment = nextEnv;
+    ctx.envTex = nextEnv;
+    oldEnv.dispose();
+
+    // Coordinate labels: dispose the old textures, mint new ones.
+    ctx.coordMats.forEach((mat, i) => {
+      const oldMap = mat.map;
+      const nextMap = makeCoordTexture(ctx.coordLabels[i] ?? "", spec.coordHex);
+      ctx.texturesToDispose = ctx.texturesToDispose.filter((tex) => tex !== oldMap);
+      ctx.texturesToDispose.push(nextMap);
+      mat.map = nextMap;
+      mat.needsUpdate = true;
+      oldMap?.dispose();
+    });
+
+    // Markers / sparks / selection border follow the theme accent.
+    ctx.dotMat.color.setHex(spec.accentColor);
+    ctx.sparkMat.color.setHex(spec.accentColor);
+    ctx.selBorderMat.color.setHex(spec.accentColor);
 
     ctx.whitePieceMat.color.setHex(spec.whitePiece);
     ctx.whitePieceMat.roughness = spec.whiteRoughness;
@@ -1211,17 +1378,74 @@ export function ChessBoard3D({
       }
     }
 
-    while (ctx.pieceLayer.children.length > 0) {
-      ctx.pieceLayer.remove(ctx.pieceLayer.children[0]);
-    }
-    ctx.pieceMeshes.clear();
-    ctx.activeAnim = null;
+    // FEN diff: reuse the existing piece groups and only move/remove/add
+    // the squares that changed — the old code rebuilt the whole ~150-200
+    // mesh set on every move. The mover's group is repositioned (with the
+    // slide animation); captures, en passant and promotions fall through
+    // to remove+add. Castling's rook is remove+add (no slide).
+    const prevBoard = ctx.prevBoard;
+    const moverFrom = fenOnlyChanged && hadPrevious && lastMove ? lastMove.from : null;
+    const moverTo = fenOnlyChanged && hadPrevious && lastMove ? lastMove.to : null;
+    const sqAt = (r: number, c: number) => `${String.fromCharCode(97 + c)}${8 - r}` as Square;
+    const prevAt = (sq: Square) => {
+      const f = sq.charCodeAt(0) - 97;
+      const r = 8 - Number(sq[1]);
+      return prevBoard?.[r]?.[f] ?? null;
+    };
 
+    // 1) Remove groups on squares that are now empty or hold a different
+    //    piece (captured pieces included), except the mover's source.
+    for (let r = 0; r < 8; r += 1) {
+      for (let c = 0; c < 8; c += 1) {
+        const sq = sqAt(r, c);
+        const prev = prevBoard?.[r]?.[c] ?? null;
+        const next = board[r][c];
+        const same = prev && next && prev.type === next.type && prev.color === next.color;
+        if (same) continue;
+        if (moverFrom && sq === moverFrom) continue;
+        const group = ctx.pieceMeshes.get(sq);
+        if (!group) continue;
+        ctx.pieceLayer.remove(group);
+        ctx.pieceMeshes.delete(sq);
+      }
+    }
+
+    // 2) Move the mover's group to its destination (animated), or remove
+    //    it when the piece changed type (promotion) so step 3 can add the
+    //    new piece.
+    ctx.activeAnim = null;
+    if (moverFrom && moverTo) {
+      const moverGroup = ctx.pieceMeshes.get(moverFrom);
+      const prevFrom = prevAt(moverFrom);
+      const nextTo = board[8 - Number(moverTo[1])]?.[moverTo.charCodeAt(0) - 97] ?? null;
+      if (moverGroup && prevFrom && nextTo && prevFrom.type === nextTo.type && prevFrom.color === nextTo.color) {
+        const fromPos = squareToWorld(moverFrom);
+        const toPos = squareToWorld(moverTo);
+        ctx.pieceMeshes.delete(moverFrom);
+        moverGroup.userData.square = moverTo;
+        moverGroup.position.set(fromPos.x, 0, fromPos.z);
+        ctx.pieceMeshes.set(moverTo, moverGroup);
+        ctx.activeAnim = {
+          group: moverGroup,
+          from: fromPos,
+          to: toPos,
+          start: performance.now(),
+          duration: 165,
+          isKnight: nextTo.type === "n",
+        };
+      } else if (moverGroup) {
+        ctx.pieceLayer.remove(moverGroup);
+        ctx.pieceMeshes.delete(moverFrom);
+      }
+    }
+
+    // 3) Add groups only for squares that still need one.
     for (let r = 0; r < 8; r += 1) {
       for (let c = 0; c < 8; c += 1) {
         const piece = board[r][c];
         if (!piece) continue;
-        const sq = `${String.fromCharCode(97 + c)}${8 - r}` as Square;
+        const sq = sqAt(r, c);
+        if (ctx.pieceMeshes.has(sq)) continue;
         const mat = piece.color === "w" ? ctx.whitePieceMat : ctx.blackPieceMat;
         const meshGroup = instantiatePieceFromBank(
           piece.type,
@@ -1233,31 +1457,22 @@ export function ChessBoard3D({
         );
         const pos = squareToWorld(sq);
         meshGroup.userData.square = sq;
-
-        if (fenOnlyChanged && hadPrevious && lastMove && lastMove.to === sq) {
-          const fromPos = squareToWorld(lastMove.from);
-          meshGroup.position.set(fromPos.x, 0, fromPos.z);
-          ctx.activeAnim = {
-            group: meshGroup,
-            from: fromPos,
-            to: pos,
-            start: performance.now(),
-            duration: 165,
-            isKnight: piece.type === "n",
-          };
-        } else {
-          meshGroup.position.set(pos.x, 0, pos.z);
-        }
-
+        meshGroup.position.set(pos.x, 0, pos.z);
         ctx.pieceLayer.add(meshGroup);
         ctx.pieceMeshes.set(sq, meshGroup);
       }
     }
+    ctx.prevBoard = board.map((row) => row.map((cell) => (cell ? { ...cell } : null)));
 
-    while (ctx.capturedLayer.children.length > 0) {
-      ctx.capturedLayer.remove(ctx.capturedLayer.children[0]);
+    // Captured tray: rebuild only when the captured signature changed, not
+    // on every move.
+    if (ctx.prevCapturedSig !== capturedSig) {
+      ctx.prevCapturedSig = capturedSig;
+      while (ctx.capturedLayer.children.length > 0) {
+        ctx.capturedLayer.remove(ctx.capturedLayer.children[0]);
+      }
     }
-    if (capturedPieces) {
+    if (capturedPieces && ctx.prevCapturedSig === capturedSig && ctx.capturedLayer.children.length === 0) {
       capturedPieces.white.slice(0, 12).forEach((t, i) => {
         const col = i < 8 ? -4.58 : -4.84;
         const rowZ = -3.4 + (i % 8) * 0.92;
@@ -1358,12 +1573,108 @@ export function ChessBoard3D({
     ctx.scheduleFrame();
   }, [fen, selectedSquare, legalTargets, lastMove, checkedSquare, hintMove]);
 
+  // Keyboard mode: arrow keys move the focus square (screen-relative,
+  // so the directions flip with the board), Enter/Space plays it. The
+  // focus ring is the second border in the scene; the live region below
+  // announces the position to screen readers.
+  const handleKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const turn = parseBoardFromFen(fen).turn;
+    const start: Square = focusSquare ?? (turn === "w" ? "e2" : "e7");
+    let file = start.charCodeAt(0) - 97;
+    let rank = Number(start[1]);
+    if (e.key === "ArrowUp") rank += flipped ? -1 : 1;
+    else if (e.key === "ArrowDown") rank += flipped ? 1 : -1;
+    else if (e.key === "ArrowLeft") file += flipped ? 1 : -1;
+    else if (e.key === "ArrowRight") file += flipped ? -1 : 1;
+    else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      if (focusSquare) onSquareClick(focusSquare);
+      return;
+    } else {
+      return;
+    }
+    e.preventDefault();
+    file = Math.max(0, Math.min(7, file));
+    rank = Math.max(1, Math.min(8, rank));
+    setFocusSquare(`${String.fromCharCode(97 + file)}${rank}` as Square);
+  };
+
+  const parsedSummary = parseBoardFromFen(fen);
+  const ariaSummary = `${parsedSummary.turn === "w" ? "White" : "Black"} to move. ${
+    lastMove ? `Last move ${lastMove.from} to ${lastMove.to}.` : "No moves yet."
+  }${selectedSquare ? ` Selected ${selectedSquare}.` : ""}`;
+
+  // WebGL failure fallback: a playable 2D board (same squares, same
+  // onSquareClick) plus a Retry button that re-creates the renderer.
+  if (webglError) {
+    const board = parsedSummary.board;
+    const glyphs: Record<string, string> = {
+      wp: "♙", wn: "♘", wb: "♗", wr: "♖", wq: "♕", wk: "♔",
+      bp: "♟", bn: "♞", bb: "♝", br: "♜", bq: "♛", bk: "♚",
+    };
+    return (
+      <div className="chess-3d-viewport chess-2d-fallback" role="region" aria-label="2D chessboard fallback">
+        <div className="fallback-board" role="grid" aria-label="Chessboard">
+          {board.map((row, r) =>
+            row.map((cell, c) => {
+              const sq = `${String.fromCharCode(97 + c)}${8 - r}` as Square;
+              const isLight = (r + c) % 2 === 0;
+              return (
+                <button
+                  key={sq}
+                  type="button"
+                  role="gridcell"
+                  aria-label={`${sq}${cell ? `, ${cell.color === "w" ? "white" : "black"} ${cell.type}` : ", empty"}`}
+                  className={`fallback-square ${isLight ? "is-light" : "is-dark"}${selectedSquare === sq ? " is-selected" : ""}`}
+                  onClick={() => onSquareClick(sq)}
+                >
+                  {cell ? glyphs[`${cell.color}${cell.type}`] ?? "" : ""}
+                </button>
+              );
+            })
+          )}
+        </div>
+        <p className="fallback-note">3D board unavailable ({webglError}). You can still play on the 2D board.</p>
+        <button
+          type="button"
+          className="btn-primary-sm"
+          onClick={() => {
+            setWebglError(null);
+            setWebglRetry((n) => n + 1);
+          }}
+        >
+          Retry 3D Board
+        </button>
+        <div className="sr-only" aria-live="polite">{ariaSummary}</div>
+      </div>
+    );
+  }
+
   return (
     <div
       ref={containerRef}
       className="chess-3d-viewport"
       role="region"
-      aria-label="Interactive 3D Chessboard. Tap squares to move or drag to orbit camera."
-    />
+      tabIndex={0}
+      onKeyDown={handleKeyDown}
+      aria-label="Interactive 3D Chessboard. Tap squares to move, drag to orbit camera, or use arrow keys and Enter to play from the keyboard."
+    >
+      {contextLost && (
+        <div className="webgl-lost-overlay" role="alert">
+          <span>3D context lost — tap to reload board</span>
+          <button
+            type="button"
+            className="btn-primary-sm"
+            onClick={() => {
+              setContextLost(false);
+              setWebglRetry((n) => n + 1);
+            }}
+          >
+            Reload Board
+          </button>
+        </div>
+      )}
+      <div className="sr-only" aria-live="polite">{ariaSummary}</div>
+    </div>
   );
 }

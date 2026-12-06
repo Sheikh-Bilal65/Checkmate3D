@@ -410,6 +410,13 @@ export default async function (input, ctx) {
     return { duel: publicDuel(settled), score, done: true };
   }
 
+// Orbit multiplier curve (must match the frontend and orbitRound.js):
+// 1 + (elapsedSec * 0.42) ^ 1.55. Used to judge duel probes/cashouts on
+// elapsed flight time, not the client's displayed number.
+function orbitMultiplierAtElapsedSec(elapsedSec) {
+  return 1 + Math.pow(elapsedSec * 0.42, 1.55);
+}
+
   if (action === 'duelOrbitCashout') {
     const duelId = typeof input?.duelId === 'string' ? input.duelId.trim() : '';
     const duel = await loadActiveDuelForUser(duelId, userId);
@@ -423,7 +430,13 @@ export default async function (input, ctx) {
     if (!Number.isFinite(requested) || requested < 1.01) {
       throw new EndpointError('Cashout multiplier must be at least 1.01x.', { code: 'BAD_CASHOUT' });
     }
-    const cashout = Number(requested.toFixed(2));
+    // Cap at the time-derived multiplier (+0.02 rounding tolerance) so a
+    // client cannot claim a cashout higher than the flight time allows.
+    const elapsedSec = Number(input?.elapsedSec);
+    const timeCap = Number.isFinite(elapsedSec) && elapsedSec >= 0 && elapsedSec <= 3600
+      ? orbitMultiplierAtElapsedSec(elapsedSec) + 0.02
+      : Infinity;
+    const cashout = Math.min(Number(requested.toFixed(2)), timeCap);
     // Cashing out past the stored crash point scores 0 (crashed).
     const score = cashout <= crash ? cashout : 0;
     const doneKey = isCreator ? 'doneCreator' : 'doneChallenger';
@@ -442,7 +455,14 @@ export default async function (input, ctx) {
     if (isDone(cfg, isCreator)) return { duel: publicDuel(duel), crashed: false, done: true };
     const crash = Number(cfg.crashMultiplier);
     const current = Number(input?.currentMultiplier ?? 1);
-    if (!Number.isFinite(crash) || !Number.isFinite(current) || current < crash) {
+    // Time-derived multiplier: a client under-reporting its multiplier
+    // is still caught when the elapsed flight time passes the crash.
+    const elapsedSec = Number(input?.elapsedSec);
+    const timeMult = Number.isFinite(elapsedSec) && elapsedSec >= 0 && elapsedSec <= 3600
+      ? orbitMultiplierAtElapsedSec(elapsedSec)
+      : 1;
+    const effective = Math.max(current, timeMult);
+    if (!Number.isFinite(crash) || !Number.isFinite(effective) || effective < crash) {
       return { duel: publicDuel(duel), crashed: false, done: false };
     }
     const doneKey = isCreator ? 'doneCreator' : 'doneChallenger';

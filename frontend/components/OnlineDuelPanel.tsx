@@ -18,6 +18,10 @@ interface OnlineDuelPanelProps {
   // component can route play through the server-recorded duel actions.
   onActiveDuelChange?: (duel: ArcadeDuel | null) => void;
   onNotify: (msg: string) => void;
+  // When false the lobby poller and BroadcastChannel are torn down, so a
+  // hidden tab does not poll. With lazy-mounted tabs only one panel is
+  // mounted at a time anyway; this is the belt to those braces.
+  isActive?: boolean;
 }
 
 const DUEL_STAKES = [50, 100, 250];
@@ -32,6 +36,7 @@ export function OnlineDuelPanel({
   onDuelStarted,
   onActiveDuelChange,
   onNotify,
+  isActive = true,
 }: OnlineDuelPanelProps) {
   const [openDuels, setOpenDuels] = useState<ArcadeDuel[]>([]);
   const [myDuels, setMyDuels] = useState<ArcadeDuel[]>([]);
@@ -68,7 +73,12 @@ export function OnlineDuelPanel({
       .catch(() => undefined);
   }, [source, gameType, activeDuel, updateActiveDuel]);
 
+  // One shared lobby poller per mounted panel: paused (timer + channel
+  // torn down) while the tab is hidden, so three mounted panels never poll
+  // at once. Lazy mounting in ClashGameRoom means at most one panel is
+  // mounted at a time; this also covers tabs kept mounted after a visit.
   useEffect(() => {
+    if (!isActive) return;
     loadLobby();
     const timer = window.setInterval(() => {
       if (!document.hidden) loadLobby();
@@ -88,7 +98,7 @@ export function OnlineDuelPanel({
         ch.close();
       }
     };
-  }, [loadLobby]);
+  }, [loadLobby, isActive]);
 
   const handleCreate = async () => {
     setBusy(true);

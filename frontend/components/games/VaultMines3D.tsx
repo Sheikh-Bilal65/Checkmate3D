@@ -18,6 +18,8 @@ interface VaultMines3DProps {
   onProfileUpdate: (p: PlayerProfile) => void;
   onInspectFairness: (proof: OrbitProof) => void;
   onNotify: (msg: string) => void;
+  // False while another tab is active: the duel lobby poller pauses.
+  isActive?: boolean;
 }
 
 const WAGER_OPTIONS = [25, 50, 100, 250];
@@ -30,6 +32,7 @@ export function VaultMines3D({
   onProfileUpdate,
   onInspectFairness,
   onNotify,
+  isActive = true,
 }: VaultMines3DProps) {
   const [wager, setWager] = useState(50);
   const [mineCount, setMineCount] = useState(5);
@@ -291,7 +294,7 @@ export function VaultMines3D({
           <>
             <span>
               <Target size={14} className="text-volt" aria-hidden="true" />
-              <strong>Floor {curFloor.stage}: {curFloor.name}</strong> — Stake &ge; <strong>{curFloor.minWager ?? 25}</strong>, escape with <strong>{curFloor.minMines}+ Mines</strong> &amp; <strong>{curFloor.minSafe}+ Gems</strong> for <strong>+{curFloor.coins} Coins &amp; +{curFloor.xp} XP</strong>
+              <strong>Floor {curFloor.stage}: {curFloor.name}</strong> — Stake &ge; <strong>{curFloor.minWager ?? 25}</strong>, reveal <strong>{curFloor.minSafe}+ Gems</strong> on a board with &le; <strong>{curFloor.maxMines} Mines</strong> for <strong>+{curFloor.coins} Coins &amp; +{curFloor.xp} XP</strong>
               {curFloor.extraNote ? ` (${curFloor.extraNote})` : ""}
             </span>
             <button
@@ -299,15 +302,15 @@ export function VaultMines3D({
               className="btn-ghost-xs"
               disabled={status === "active"}
               onClick={() => {
-                if (curFloor.minMines >= 9 && !unlockedNineMines) {
+                if (curFloor.maxMines >= 9 && !unlockedNineMines) {
                   onNotify("Reach Level 4 or unlock Grandmaster Pass for 9-11 Mines.");
                   return;
                 }
-                setMineCount(curFloor.minMines);
+                setMineCount(curFloor.maxMines);
                 if (curFloor.minWager && wager < curFloor.minWager) setWager(curFloor.minWager);
               }}
             >
-              Use {curFloor.minMines} Mines
+              Use {curFloor.maxMines} Mines
             </button>
           </>
         ) : (
@@ -417,6 +420,7 @@ export function VaultMines3D({
       </div>
 
       <OnlineDuelPanel
+        isActive={isActive}
         source={source}
         gameType="mines"
         profile={profile}

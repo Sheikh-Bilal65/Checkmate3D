@@ -6,8 +6,10 @@ import {
   Coins,
   Crown,
   Flame,
+  Medal,
   Rocket,
   ShieldCheck,
+  Sparkles,
   Star,
   Target,
   Trophy,
@@ -16,6 +18,7 @@ import {
   VolumeX,
   Zap,
 } from "lucide-react";
+import { TabErrorBoundary } from "@/components/TabErrorBoundary";
 import { CrownChessArena } from "@/components/games/CrownChessArena";
 import { OrbitCrash3D, type OrbitProof } from "@/components/games/OrbitCrash3D";
 import { PulseArena3D } from "@/components/games/PulseArena3D";
@@ -24,13 +27,15 @@ import { FairnessDialog } from "@/components/shop/FairnessDialog";
 import { AccountModal } from "@/components/shop/AccountModal";
 import { LeaderboardPanel } from "@/components/shop/LeaderboardPanel";
 import { MasteryPanel } from "@/components/shop/MasteryPanel";
+import { SeasonPanel } from "@/components/shop/SeasonPanel";
+import { TournamentPanel } from "@/components/shop/TournamentPanel";
 import { StarsShopPanel } from "@/components/shop/StarsShopPanel";
 import { getInitialSession, type ApiSource } from "@/lib/api";
 import { MISSIONS } from "@/lib/progression";
 import { sounds } from "@/lib/sound";
-import { buildShareLink, getStartParam, getTelegramWebApp, hideBackButton, setupBackButton, type CatalogItem, type PlayerProfile } from "@/lib/telegram";
+import { buildShareLink, getStartParam, getTelegramWebApp, hideBackButton, setupBackButton, type CatalogItem, type ChessSkinId, type PlayerProfile } from "@/lib/telegram";
 
-type PrimaryTab = "chess" | "orbit" | "mines" | "pulse" | "quests" | "ranks" | "shop";
+type PrimaryTab = "chess" | "orbit" | "mines" | "pulse" | "quests" | "season" | "tourney" | "ranks" | "shop";
 
 export function ClashGameRoom() {
   const [source, setSource] = useState<ApiSource>("local");
@@ -46,6 +51,18 @@ export function ClashGameRoom() {
   const [accountOpen, setAccountOpen] = useState(false);
   const [muted, setMuted] = useState(false);
   const [toast, setToast] = useState("");
+  // Lazy mount: a tab's game mounts on its first visit and stays mounted
+  // afterwards (state preserved), so the app never mounts all 9 tabs —
+  // and their pollers, loops and BroadcastChannels — up front.
+  const [visitedTabs, setVisitedTabs] = useState<PrimaryTab[]>(["chess"]);
+  // Orbit flight in progress (from OrbitCrash3D's onFlightChange): shown
+  // as a persistent badge on the Orbit tab while the player is elsewhere.
+  const [orbitFlight, setOrbitFlight] = useState(false);
+  // Shop skin preview: the skin shown temporarily on the real 3D board.
+  const [previewSkin, setPreviewSkin] = useState<ChessSkinId | null>(null);
+  // Shell loading timeout: the old screen sat on "Loading Checkmate3D
+  // Arena…" forever when the session request hung.
+  const [loadingTimedOut, setLoadingTimedOut] = useState(false);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -56,6 +73,12 @@ export function ClashGameRoom() {
     const t = window.setTimeout(() => setToast(""), 3800);
     return () => window.clearTimeout(t);
   }, [toast]);
+
+  useEffect(() => {
+    if (profile) return;
+    const t = window.setTimeout(() => setLoadingTimedOut(true), 12000);
+    return () => window.clearTimeout(t);
+  }, [profile]);
 
   const refreshProfile = useCallback(async () => {
     try {
@@ -85,6 +108,7 @@ export function ClashGameRoom() {
   const goToTab = useCallback((tab: PrimaryTab) => {
     if (tab === activeTab) return;
     tabHistoryRef.current.push(activeTab);
+    setVisitedTabs((prev) => (prev.includes(tab) ? prev : [...prev, tab]));
     setActiveTab(tab);
   }, [activeTab]);
 
@@ -111,8 +135,10 @@ export function ClashGameRoom() {
     tg?.setBackgroundColor?.("#070809");
 
     const startParam = getStartParam();
-    if (startParam.startsWith("chess_")) {
-      setInitialMatchId(startParam.slice(6));
+    // Friend challenge links use challenge_<matchId>; chess_<matchId> is
+    // the original invite format. Both open the match in the Chess tab.
+    if (startParam.startsWith("chess_") || startParam.startsWith("challenge_")) {
+      setInitialMatchId(startParam.replace(/^(chess|challenge)_/, ""));
       setActiveTab("chess");
     } else if (startParam === "orbit" || startParam === "crash" || startParam.startsWith("orbit_")) {
       setActiveTab("orbit");
@@ -181,7 +207,24 @@ export function ClashGameRoom() {
   if (!profile) {
     return (
       <div className="clash-loading-shell">
-        <div className="clash-loading-card">Loading Checkmate3D Arena…</div>
+        {loadingTimedOut ? (
+          <div className="clash-loading-card" role="alert">
+            <p>Checkmate3D is taking too long to load.</p>
+            <p className="text-muted">The session request did not finish in 12 seconds. Check your connection and try again.</p>
+            <button
+              type="button"
+              className="btn-primary-sm"
+              onClick={() => {
+                setLoadingTimedOut(false);
+                void refreshProfile();
+              }}
+            >
+              Retry
+            </button>
+          </div>
+        ) : (
+          <div className="clash-loading-card">Loading Checkmate3D Arena…</div>
+        )}
       </div>
     );
   }
@@ -264,6 +307,8 @@ export function ClashGameRoom() {
           { id: "mines" as const, label: "Mines 3D", icon: Bomb },
           { id: "pulse" as const, label: "Pulse", icon: Zap },
           { id: "quests" as const, label: claimableMissionsCount > 0 ? `Quests (${claimableMissionsCount})` : "Quests", icon: Target },
+          { id: "season" as const, label: "Season", icon: Sparkles },
+          { id: "tourney" as const, label: "Tourney", icon: Medal },
           { id: "ranks" as const, label: "Ranks", icon: Trophy },
           { id: "shop" as const, label: "Shop", icon: Star },
         ].map((tab) => {
@@ -280,6 +325,9 @@ export function ClashGameRoom() {
             >
               <Icon size={15} aria-hidden="true" />
               <span>{tab.label}</span>
+              {tab.id === "orbit" && orbitFlight && (
+                <span className="flight-dot" aria-label="Flight in progress" title="Flight in progress" />
+              )}
             </button>
           );
         })}
@@ -294,20 +342,27 @@ export function ClashGameRoom() {
 
       {/* Main Content */}
       <main className="clash-stage">
+        {(visitedTabs.includes("chess") || activeTab === "chess") && (
         <div hidden={activeTab !== "chess"}>
+          <TabErrorBoundary tabName="Chess" key={`chess-${activeTab === "chess"}`}>
           <CrownChessArena
             source={source}
             profile={profile}
             botUsername={botUsername}
             initialMatchId={initialMatchId}
             isActive={activeTab === "chess"}
+            previewTheme={previewSkin}
+            onClearPreview={() => setPreviewSkin(null)}
             onProfileUpdate={setProfile}
             onOpenShop={handleOpenShop}
             onNotify={notify}
           />
+          </TabErrorBoundary>
         </div>
-
+        )}
+        {(visitedTabs.includes("orbit") || activeTab === "orbit") && (
         <div hidden={activeTab !== "orbit"}>
+          <TabErrorBoundary tabName="Orbit" key={`orbit-${activeTab === "orbit"}`}>
           <OrbitCrash3D
             source={source}
             profile={profile}
@@ -317,10 +372,14 @@ export function ClashGameRoom() {
             onInspectFairness={setFairnessProof}
             onOpenShop={handleOpenShop}
             onNotify={notify}
+            onFlightChange={setOrbitFlight}
           />
+          </TabErrorBoundary>
         </div>
-
+        )}
+        {(visitedTabs.includes("mines") || activeTab === "mines") && (
         <div hidden={activeTab !== "mines"}>
+          <TabErrorBoundary tabName="Mines" key={`mines-${activeTab === "mines"}`}>
           <VaultMines3D
             source={source}
             profile={profile}
@@ -328,33 +387,72 @@ export function ClashGameRoom() {
             onProfileUpdate={setProfile}
             onInspectFairness={setFairnessProof}
             onNotify={notify}
+            isActive={activeTab === "mines"}
           />
+          </TabErrorBoundary>
         </div>
-
+        )}
+        {(visitedTabs.includes("pulse") || activeTab === "pulse") && (
         <div hidden={activeTab !== "pulse"}>
+          <TabErrorBoundary tabName="Pulse" key={`pulse-${activeTab === "pulse"}`}>
           <PulseArena3D
             source={source}
             profile={profile}
             botUsername={botUsername}
             onProfileUpdate={setProfile}
             onNotify={notify}
+            isActive={activeTab === "pulse"}
           />
+          </TabErrorBoundary>
         </div>
-
+        )}
+        {(visitedTabs.includes("quests") || activeTab === "quests") && (
         <div hidden={activeTab !== "quests"}>
+          <TabErrorBoundary tabName="Quests" key={`quests-${activeTab === "quests"}`}>
           <MasteryPanel
             source={source}
             profile={profile}
             onProfileUpdate={setProfile}
             onNotify={notify}
           />
+          </TabErrorBoundary>
         </div>
-
+        )}
+        {(visitedTabs.includes("season") || activeTab === "season") && (
+        <div hidden={activeTab !== "season"}>
+          <TabErrorBoundary tabName="Season" key={`season-${activeTab === "season"}`}>
+          <SeasonPanel
+            source={source}
+            profile={profile}
+            onProfileUpdate={setProfile}
+            onNotify={notify}
+            onOpenShop={handleOpenShop}
+          />
+          </TabErrorBoundary>
+        </div>
+        )}
+        {(visitedTabs.includes("tourney") || activeTab === "tourney") && (
+        <div hidden={activeTab !== "tourney"}>
+          <TabErrorBoundary tabName="Tourney" key={`tourney-${activeTab === "tourney"}`}>
+          <TournamentPanel
+            source={source}
+            profile={profile}
+            onProfileUpdate={setProfile}
+            onNotify={notify}
+          />
+          </TabErrorBoundary>
+        </div>
+        )}
+        {(visitedTabs.includes("ranks") || activeTab === "ranks") && (
         <div hidden={activeTab !== "ranks"}>
+          <TabErrorBoundary tabName="Ranks" key={`ranks-${activeTab === "ranks"}`}>
           <LeaderboardPanel source={source} isActive={activeTab === "ranks"} />
+          </TabErrorBoundary>
         </div>
-
+        )}
+        {(visitedTabs.includes("shop") || activeTab === "shop") && (
         <div hidden={activeTab !== "shop"}>
+          <TabErrorBoundary tabName="Shop" key={`shop-${activeTab === "shop"}`}>
           <StarsShopPanel
             source={source}
             profile={profile}
@@ -364,8 +462,14 @@ export function ClashGameRoom() {
             onRefreshProfile={refreshProfile}
             onShareReferral={handleShareReferral}
             onNotify={notify}
+            onPreviewSkin={(skin) => {
+              setPreviewSkin(skin);
+              goToTab("chess");
+            }}
           />
+          </TabErrorBoundary>
         </div>
+        )}
       </main>
 
       <footer className="clash-footer">

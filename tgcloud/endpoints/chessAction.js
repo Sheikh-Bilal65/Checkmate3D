@@ -9,14 +9,17 @@ import {
 } from '../lib/chessRules.js';
 import { buildMiniAppDeepLink, getBotUsername } from '../lib/config.js';
 import { randomHex } from '../lib/fairness.js';
-import { findPuzzle, getDailyPuzzle, getRushPuzzles } from '../lib/puzzles.js';
+import { clampPuzzleRating, findPuzzle, getDailyPuzzle, getRushPuzzles, puzzleForRating } from '../lib/puzzles.js';
 import { checkGameStartLimit, checkRateLimit } from '../lib/rateLimit.js';
+import { awardSeasonXp } from '../lib/seasons.js';
+import { recordTournamentResult } from '../lib/tournaments.js';
 import {
   claimRewardLedger,
   extractDisplayName,
   getOrCreatePlayer,
   grantRankUnlocksIfEligible,
   normalizeJsonArray,
+  normalizeQuestStats,
   publicProfile,
   telegramUserId,
   utcDay,
@@ -244,6 +247,13 @@ async function applyPvpMatchResult(match, winner, endReason) {
       .run(),
   ]);
 
+  // P1: weekly tournament points (server-settled only) + season XP for
+  // both players. Best-effort — a tournament/season failure must never
+  // break a PvP settle that already paid out.
+  try { await recordTournamentResult(match.whiteId, match.blackId, winner); } catch {}
+  await awardSeasonXp(match.whiteId, whiteXp);
+  await awardSeasonXp(match.blackId, blackXp);
+
   // Best-effort game finished notice to both players
   try {
     const label =
@@ -408,12 +418,21 @@ export default async function (input, ctx) {
       .limit(12)
       .all();
 
+    // P1 widening Elo band: start at +/-200, widen by +100 every 30s a
+    // seat has waited (capped at +/-600), so a player is never instantly
+    // matched against a far stronger/weaker opponent, but also never waits
+    // forever. The band is computed server-side from the seat's createdAt.
+    const nowSec = Math.floor(Date.now() / 1000);
     let openSeat = null;
+    let matchedBand = PVP_ELO_BAND;
     for (const seat of openSeats) {
       const creator = await db.select().from(players).where(eq(players.userId, seat.whiteId)).get();
       if (!creator) continue;
-      if (Math.abs(Number(player.chessElo || 1200) - Number(creator.chessElo || 1200)) <= PVP_ELO_BAND) {
+      const waitedSec = Math.max(0, nowSec - Number(seat.createdAt || nowSec));
+      const band = Math.min(600, PVP_ELO_BAND + Math.floor(waitedSec / 30) * 100);
+      if (Math.abs(Number(player.chessElo || 1200) - Number(creator.chessElo || 1200)) <= band) {
         openSeat = seat;
+        matchedBand = band;
         break;
       }
     }
@@ -437,7 +456,7 @@ export default async function (input, ctx) {
         .run();
 
       if (joined.rows?.length) {
-        return { match: joined.rows[0], matched: true };
+        return { match: joined.rows[0], matched: true, eloBand: matchedBand };
       }
       await refundPvpStakeOnce({ matchId: openSeat.matchId, whiteId: userId });
     }
@@ -489,6 +508,8 @@ export default async function (input, ctx) {
     return {
       match: inserted.rows?.[0],
       matched: false,
+      eloBand: PVP_ELO_BAND,
+      waitingSeconds: 0,
       inviteLink: buildMiniAppDeepLink(botUsername, `chess_${matchId}`),
     };
   }
@@ -759,6 +780,115 @@ export default async function (input, ctx) {
     return { match: result.match, timedOut: result.settled };
   }
 
+  // --- P1 rematch ---------------------------------------------------------
+  // After a finished PvP game, either player can offer a rematch; if the
+  // other accepts within 60s, the server creates a new match (colors
+  // swapped, same variant/time control) and deducts the 25-coin entry
+  // stake from both players. No client score is involved — the new match
+  // is a fresh server-owned match linked via rematchOf.
+  const REMATCH_WINDOW_MS = 60 * 1000;
+  if (action === 'offerRematch' || action === 'cancelRematch') {
+    const matchId = typeof input?.matchId === 'string' ? input.matchId.trim() : '';
+    const match = await db.select().from(chessMatches).where(eq(chessMatches.matchId, matchId)).get();
+    if (!match) throw new EndpointError('Match not found.', { code: 'NOT_FOUND' });
+    if (match.status !== 'finished') throw new EndpointError('Rematch is only available after a finished match.', { code: 'NOT_FINISHED' });
+    if (match.whiteId !== userId && match.blackId !== userId) {
+      throw new EndpointError('You are not a player in this match.', { code: 'FORBIDDEN' });
+    }
+    const patch = action === 'offerRematch'
+      ? { rematchOfferBy: userId, rematchOfferAt: Date.now() }
+      : { rematchOfferBy: 0, rematchOfferAt: 0 };
+    const updated = await db.update(chessMatches)
+      .set(patch)
+      .where(eq(chessMatches.matchId, matchId))
+      .returning()
+      .run();
+    return { match: updated.rows?.[0] || match };
+  }
+
+  if (action === 'acceptRematch') {
+    const matchId = typeof input?.matchId === 'string' ? input.matchId.trim() : '';
+    const match = await db.select().from(chessMatches).where(eq(chessMatches.matchId, matchId)).get();
+    if (!match) throw new EndpointError('Match not found.', { code: 'NOT_FOUND' });
+    if (match.status !== 'finished') throw new EndpointError('Rematch is only available after a finished match.', { code: 'NOT_FINISHED' });
+    if (match.whiteId !== userId && match.blackId !== userId) {
+      throw new EndpointError('You are not a player in this match.', { code: 'FORBIDDEN' });
+    }
+    if (!match.rematchOfferBy || match.rematchOfferBy === userId) {
+      throw new EndpointError('No rematch offer to accept.', { code: 'NO_OFFER' });
+    }
+    if (Date.now() - Number(match.rematchOfferAt || 0) > REMATCH_WINDOW_MS) {
+      throw new EndpointError('The rematch offer expired (60s).', { code: 'OFFER_EXPIRED' });
+    }
+    // Clear the offer first (guarded by the offer state) so it can be
+    // accepted at most once.
+    const cleared = await db.update(chessMatches)
+      .set({ rematchOfferBy: 0, rematchOfferAt: 0 })
+      .where(and(eq(chessMatches.matchId, matchId), eq(chessMatches.rematchOfferBy, match.rematchOfferBy)))
+      .returning()
+      .run();
+    if (!cleared.rows?.length) throw new EndpointError('Rematch offer already used.', { code: 'CONFLICT' });
+
+    // Colors swap: the previous Black becomes White and moves first.
+    const newWhiteId = match.blackId;
+    const newBlackId = match.whiteId;
+    const newWhiteName = match.blackName;
+    const newBlackName = match.whiteName;
+    // Both players pay the 25-coin entry stake for the rematch. If the
+    // second deduction fails, refund the first so nobody pays for a match
+    // that never starts.
+    await deductPvpStake(newWhiteId);
+    try {
+      await deductPvpStake(newBlackId);
+    } catch (err) {
+      await db.update(players)
+        .set({ coins: sql`${players.coins} + ${PVP_ENTRY_STAKE}` })
+        .where(eq(players.userId, newWhiteId))
+        .run();
+      throw err;
+    }
+    const newMatchId = `m_${randomHex(5)}`;
+    const now = Date.now();
+    const initialMs = Number(match.timeControlSec || 0) * 1000;
+    const inserted = await db.insert(chessMatches)
+      .values({
+        matchId: newMatchId,
+        whiteId: newWhiteId,
+        blackId: newBlackId,
+        whiteName: newWhiteName,
+        blackName: newBlackName,
+        variant: match.variant,
+        initialFen: match.initialFen,
+        fen: match.initialFen,
+        moves: [],
+        turn: 'w',
+        whiteChecks: 0,
+        blackChecks: 0,
+        status: 'active',
+        winner: '',
+        endReason: '',
+        timeControlSec: Number(match.timeControlSec || 0),
+        incrementSec: Number(match.incrementSec || 0),
+        whiteTimeMs: initialMs,
+        blackTimeMs: initialMs,
+        lastMoveAt: now,
+        version: 0,
+        createdAt: Math.floor(now / 1000),
+        rematchOfferBy: 0,
+        rematchOfferAt: 0,
+        rematchOf: matchId,
+      })
+      .returning()
+      .run();
+    const newMatch = inserted.rows?.[0];
+    try {
+      await api.sendMessage({ chat_id: match.rematchOfferBy, text: `${displayName} accepted your rematch!` });
+    } catch {
+      // Ignore chat errors
+    }
+    return { match: newMatch };
+  }
+
   if (action === 'useHint') {
     const updated = await db.update(players)
       .set({ hintsBalance: sql`${players.hintsBalance} - 1` })
@@ -980,6 +1110,7 @@ export default async function (input, ctx) {
       .run();
 
     const finalRow = await grantRankUnlocksIfEligible(updated.rows?.[0] || player);
+    await awardSeasonXp(userId, xpGain);
     return {
       profile: publicProfile(finalRow, today),
       xpGain,
@@ -998,7 +1129,13 @@ export default async function (input, ctx) {
       puzzle = findPuzzle(input.puzzleId);
       if (!puzzle) throw new EndpointError('Puzzle not found.', { code: 'NOT_FOUND' });
     } else {
-      puzzle = getDailyPuzzle(today);
+      // Adaptive training puzzle: closest to the player's stored puzzle
+      // rating (players.questStats.puzzleRating, default 1000). The daily
+      // puzzle is the only deterministic rotation; adaptive picks vary by
+      // rating and day so the pool is not exhausted in one sitting.
+      const qs = normalizeQuestStats(player.questStats);
+      const rating = clampPuzzleRating(Number(qs.puzzleRating));
+      puzzle = puzzleForRating(rating, today);
     }
     const sessionId = `pz_${Date.now()}_${randomHex(4)}`;
     await db.insert(puzzleSessions)
@@ -1013,7 +1150,8 @@ export default async function (input, ctx) {
       })
       .run();
     // NOTE: solutionUci is intentionally NOT returned.
-    return { sessionId, puzzleId: puzzle.id, fen: puzzle.fen, title: puzzle.title, theme: puzzle.theme, hint: puzzle.hint };
+    const qs = normalizeQuestStats(player.questStats);
+    return { sessionId, puzzleId: puzzle.id, fen: puzzle.fen, title: puzzle.title, theme: puzzle.theme, hint: puzzle.hint, puzzleRating: clampPuzzleRating(Number(qs.puzzleRating)), puzzleDifficulty: puzzle.rating };
   }
 
   if (action === 'solvePuzzle') {
@@ -1037,7 +1175,16 @@ export default async function (input, ctx) {
       // retry. Credit is ledger-gated per puzzleId, so retries cannot
       // double-pay; brute-forcing the key move is rate-limited by
       // checkGameStartLimit on startPuzzle (new sessions) — see report.
-      return { correct: false, profile: publicProfile(player) };
+      // Adaptive difficulty: a wrong answer lowers the stored puzzle
+      // rating by 15 (floor 600) so the next adaptive pick is easier.
+      const qs = normalizeQuestStats(player.questStats);
+      const nextRating = clampPuzzleRating(Number(qs.puzzleRating) - 15);
+      const fresh = (await db.update(players)
+        .set({ questStats: { ...qs, puzzleRating: nextRating } })
+        .where(eq(players.userId, userId))
+        .returning()
+        .run()).rows?.[0] || player;
+      return { correct: false, profile: publicProfile(fresh), puzzleRating: nextRating };
     }
 
     const closed = await db.update(puzzleSessions)
@@ -1058,24 +1205,32 @@ export default async function (input, ctx) {
     const xpGain = isFirstDaily ? 35 : 8;
     const coinGain = isFirstDaily ? 60 : 15;
 
+    // Adaptive difficulty: a correct solve raises the stored puzzle
+    // rating by 25 (cap 1800) so the next adaptive pick is harder. The
+    // rating lives in players.questStats (JSON) — no schema migration.
+    const qsSolved = normalizeQuestStats(player.questStats);
+    const solvedRating = clampPuzzleRating(Number(qsSolved.puzzleRating) + 25);
     const updated = await db.update(players)
       .set({
         puzzlesSolved: sql`${players.puzzlesSolved} + 1`,
         lastPuzzleDay: today,
         totalXp: sql`${players.totalXp} + ${xpGain}`,
         coins: sql`${players.coins} + ${coinGain}`,
+        questStats: { ...qsSolved, puzzleRating: solvedRating },
       })
       .where(eq(players.userId, userId))
       .returning()
       .run();
 
     const finalRow = await grantRankUnlocksIfEligible(updated.rows?.[0] || player);
+    await awardSeasonXp(userId, xpGain);
     return {
       correct: true,
       profile: publicProfile(finalRow, today),
       xpGain,
       coinGain,
       dailyBonus: isFirstDaily,
+      puzzleRating: solvedRating,
     };
   }
 
@@ -1164,6 +1319,7 @@ export default async function (input, ctx) {
         .run();
       const finalRow = await grantRankUnlocksIfEligible(updated.rows?.[0] || player);
       profile = publicProfile(finalRow);
+      await awardSeasonXp(userId, xpGain);
     }
 
     return {

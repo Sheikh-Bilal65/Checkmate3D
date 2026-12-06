@@ -61,6 +61,11 @@ export interface OrbitSectorSpec {
   stage: number;
   name: string;
   targetMult: number;
+  // P1 skill-based clears: `clearAt` is the cashout threshold and
+  // `clearsNeeded` is how many such cashouts clear the sector (was a
+  // single 12.0x cashout for Sector 5 — a lottery ticket).
+  clearAt: number;
+  clearsNeeded: number;
   minWager: number;
   coins: number;
   xp: number;
@@ -68,17 +73,21 @@ export interface OrbitSectorSpec {
 }
 
 export const ORBIT_SECTORS: OrbitSectorSpec[] = [
-  { stage: 1, name: "Leo Escape", targetMult: 1.8, minWager: 50, coins: 75, xp: 35 },
-  { stage: 2, name: "Lunar Transfer", targetMult: 2.8, minWager: 100, coins: 150, xp: 60 },
-  { stage: 3, name: "Mars Slingshot", targetMult: 4.5, minWager: 150, coins: 260, xp: 100, unlockItem: "aurora_ion" },
-  { stage: 4, name: "Titan Halo", targetMult: 7.5, minWager: 200, coins: 420, xp: 150 },
-  { stage: 5, name: "Deep Void Apex", targetMult: 12.0, minWager: 300, coins: 750, xp: 240 },
+  { stage: 1, name: "Leo Escape", targetMult: 1.8, clearAt: 1.8, clearsNeeded: 1, minWager: 50, coins: 75, xp: 35 },
+  { stage: 2, name: "Lunar Transfer", targetMult: 2.8, clearAt: 2.8, clearsNeeded: 1, minWager: 100, coins: 150, xp: 60 },
+  { stage: 3, name: "Mars Slingshot", targetMult: 4.5, clearAt: 4.5, clearsNeeded: 1, minWager: 150, coins: 260, xp: 100, unlockItem: "aurora_ion" },
+  { stage: 4, name: "Titan Halo", targetMult: 7.5, clearAt: 5.0, clearsNeeded: 2, minWager: 200, coins: 420, xp: 150 },
+  { stage: 5, name: "Deep Void Apex", targetMult: 12.0, clearAt: 6.0, clearsNeeded: 3, minWager: 300, coins: 750, xp: 240 },
 ];
 
 export interface VaultFloorSpec {
   stage: number;
   name: string;
+  // P1 skill-based floors: clear by revealing `minSafe` safe gems on a
+  // board with AT MOST `maxMines` mines (was a minimum mine count — a
+  // luck gate). `minMines` is kept as 0 for backwards compat.
   minMines: number;
+  maxMines: number;
   minSafe: number;
   minWager: number;
   coins: number;
@@ -87,11 +96,11 @@ export interface VaultFloorSpec {
 }
 
 export const VAULT_FLOORS: VaultFloorSpec[] = [
-  { stage: 1, name: "Perimeter Vault", minMines: 5, minSafe: 4, minWager: 50, coins: 65, xp: 30 },
-  { stage: 2, name: "Treasury Vault", minMines: 5, minSafe: 6, minWager: 100, coins: 130, xp: 55 },
-  { stage: 3, name: "Obsidian Core", minMines: 7, minSafe: 6, minWager: 150, coins: 240, xp: 90, extraNote: "+1 Streak Shield" },
-  { stage: 4, name: "Quantum Safe", minMines: 9, minSafe: 6, minWager: 200, coins: 400, xp: 145 },
-  { stage: 5, name: "Singularity Core", minMines: 11, minSafe: 6, minWager: 250, coins: 700, xp: 240, extraNote: "+2 Engine Hints" },
+  { stage: 1, name: "Perimeter Vault", minMines: 0, maxMines: 5, minSafe: 4, minWager: 50, coins: 65, xp: 30 },
+  { stage: 2, name: "Treasury Vault", minMines: 0, maxMines: 5, minSafe: 6, minWager: 100, coins: 130, xp: 55 },
+  { stage: 3, name: "Obsidian Core", minMines: 0, maxMines: 7, minSafe: 8, minWager: 150, coins: 240, xp: 90, extraNote: "+1 Streak Shield" },
+  { stage: 4, name: "Quantum Safe", minMines: 0, maxMines: 7, minSafe: 10, minWager: 200, coins: 400, xp: 145 },
+  { stage: 5, name: "Singularity Core", minMines: 0, maxMines: 9, minSafe: 12, minWager: 250, coins: 700, xp: 240, extraNote: "+2 Engine Hints" },
 ];
 
 export interface PulseStageSpec {
@@ -165,7 +174,7 @@ export const MISSIONS: MissionDef[] = [
   {
     id: "m_vault_cracker",
     title: "Master Safecracker",
-    description: "Clear Vault Floor 2 (5+ Mines with 6 safe gems).",
+    description: "Clear Vault Floor 2 (reveal 6 safe gems on a board with at most 5 mines).",
     rewardXp: 100,
     rewardCoins: 240,
     rewardHints: 0,
@@ -201,7 +210,12 @@ export interface BotPersonality {
   id: string;
   stage: number;
   name: string;
+  // Honest strength: `elo` is now an approximate midpoint of the
+  // calibrated range in TIER_STRENGTH_LABELS (engine.ts) — it is NOT a
+  // measured FIDE Elo, and no bot is a grandmaster. `strengthLabel` is
+  // what the UI should show (e.g. "Strong club · ≈1300–1500").
   elo: number;
+  strengthLabel: string;
   engineTier: "rookie" | "club" | "tactician" | "master" | "grandmaster";
   tagline: string;
   requiresBotId?: string;
@@ -209,12 +223,12 @@ export interface BotPersonality {
 }
 
 export const BOT_ROSTER: BotPersonality[] = [
-  { id: "bot_rookie", stage: 1, name: "Pawn Scout", elo: 720, engineTier: "rookie", tagline: "Stage 1 Gatekeeper" },
-  { id: "bot_club", stage: 2, name: "Club Strategist", elo: 1080, engineTier: "club", tagline: "Clear Stage 1 to challenge", requiresBotId: "bot_rookie" },
-  { id: "bot_blitz_viper", stage: 3, name: "Blitz Viper", elo: 1360, engineTier: "tactician", tagline: "Clear Stage 2 to challenge", requiresBotId: "bot_club" },
-  { id: "bot_tactician", stage: 4, name: "Iron Tactician", elo: 1520, engineTier: "tactician", tagline: "Clear Stage 3 to challenge", requiresBotId: "bot_blitz_viper" },
-  { id: "bot_warden", stage: 5, name: "Endgame Warden", elo: 1780, engineTier: "master", tagline: "Clear Stage 4 to challenge", requiresBotId: "bot_tactician" },
-  { id: "bot_master", stage: 6, name: "IM Aurelius", elo: 1960, engineTier: "master", tagline: "Clear Stage 5 to challenge", requiresBotId: "bot_warden" },
-  { id: "bot_grandmaster", stage: 7, name: "GM Solaris", elo: 2180, engineTier: "grandmaster", tagline: "Clear Stage 6 to challenge", requiresBotId: "bot_master" },
-  { id: "bot_crown_boss", stage: 8, name: "Supreme Crown", elo: 2380, engineTier: "grandmaster", tagline: "Final Boss (Clear Stage 7 or Lv.4+VIP)", requiresBotId: "bot_grandmaster", minLevel: 4 },
+  { id: "bot_rookie", stage: 1, name: "Pawn Scout", elo: 800, strengthLabel: "Beginner · ≈700–900", engineTier: "rookie", tagline: "Stage 1 Gatekeeper" },
+  { id: "bot_club", stage: 2, name: "Club Strategist", elo: 1100, strengthLabel: "Club · ≈1000–1200", engineTier: "club", tagline: "Clear Stage 1 to challenge", requiresBotId: "bot_rookie" },
+  { id: "bot_blitz_viper", stage: 3, name: "Blitz Viper", elo: 1400, strengthLabel: "Strong club · ≈1300–1500", engineTier: "tactician", tagline: "Clear Stage 2 to challenge", requiresBotId: "bot_club" },
+  { id: "bot_tactician", stage: 4, name: "Iron Tactician", elo: 1400, strengthLabel: "Strong club · ≈1300–1500", engineTier: "tactician", tagline: "Clear Stage 3 to challenge", requiresBotId: "bot_blitz_viper" },
+  { id: "bot_warden", stage: 5, name: "Endgame Warden", elo: 1700, strengthLabel: "Expert club · ≈1600–1800", engineTier: "master", tagline: "Clear Stage 4 to challenge", requiresBotId: "bot_tactician" },
+  { id: "bot_master", stage: 6, name: "Club Master", elo: 1700, strengthLabel: "Expert club · ≈1600–1800", engineTier: "master", tagline: "Clear Stage 5 to challenge", requiresBotId: "bot_warden" },
+  { id: "bot_grandmaster", stage: 7, name: "Solaris", elo: 1900, strengthLabel: "Top club · ≈1800–2000", engineTier: "grandmaster", tagline: "Clear Stage 6 to challenge", requiresBotId: "bot_master" },
+  { id: "bot_crown_boss", stage: 8, name: "Supreme Crown", elo: 1900, strengthLabel: "Top club · ≈1800–2000", engineTier: "grandmaster", tagline: "Final Boss (Clear Stage 7 or Lv.4+VIP)", requiresBotId: "bot_grandmaster", minLevel: 4 },
 ];

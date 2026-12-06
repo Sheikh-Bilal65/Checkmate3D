@@ -2,14 +2,14 @@
 
 import { useEffect, useState } from "react";
 import { Crown, RefreshCw, Trophy } from "lucide-react";
-import { getLeaderboardApi, type ApiSource, type LeaderboardEntry, type LeaderboardResponse } from "@/lib/api";
+import { getLeaderboardApi, type ApiSource, type LeaderboardEntry, type LeaderboardResponse, type TournamentStandingEntry } from "@/lib/api";
 
 interface LeaderboardPanelProps {
   source: ApiSource;
   isActive: boolean;
 }
 
-type BoardCategory = "chess" | "xp" | "coins" | "sequence";
+type BoardCategory = "chess" | "xp" | "coins" | "sequence" | "weekly-tournament" | "weekly-season";
 
 export function LeaderboardPanel({ source, isActive }: LeaderboardPanelProps) {
   const [cat, setCat] = useState<BoardCategory>("chess");
@@ -28,7 +28,10 @@ export function LeaderboardPanel({ source, isActive }: LeaderboardPanelProps) {
     if (isActive) load();
   }, [isActive, source]);
 
-  const rows: LeaderboardEntry[] = data ? data[cat] : [];
+  const isWeekly = cat === "weekly-tournament" || cat === "weekly-season";
+  const rows: LeaderboardEntry[] = data && !isWeekly ? data[cat] : [];
+  const weeklyTournament: TournamentStandingEntry[] = data?.weekly?.tournament || [];
+  const weeklySeason: LeaderboardEntry[] = data?.weekly?.season || [];
 
   return (
     <section className="arena-panel" aria-label="Global Leaderboards">
@@ -48,6 +51,8 @@ export function LeaderboardPanel({ source, isActive }: LeaderboardPanelProps) {
           { id: "sequence" as const, label: "Sequence Echo" },
           { id: "xp" as const, label: "Rank XP" },
           { id: "coins" as const, label: "Arcade Coins" },
+          { id: "weekly-tournament" as const, label: "Weekly Tourney" },
+          { id: "weekly-season" as const, label: "Season XP" },
         ].map((t) => (
           <button
             key={t.id}
@@ -63,7 +68,38 @@ export function LeaderboardPanel({ source, isActive }: LeaderboardPanelProps) {
       </div>
 
       <div className="leader-table" role="region" aria-label="Leaderboard rankings">
-        {rows.length === 0 ? (
+        {cat === "weekly-tournament" ? (
+          weeklyTournament.length === 0 ? (
+            <p className="empty-state-note">No tournament entries this week — win a rated PvP game to take the lead.</p>
+          ) : (
+            weeklyTournament.map((s, idx) => {
+              const isMe = data?.viewerId === s.userId;
+              return (
+                <div key={s.userId} className={`leader-row ${isMe ? "is-me" : ""}`}>
+                  <span className="leader-rank">{idx === 0 ? <Trophy size={15} className="text-gold" aria-hidden="true" /> : `#${idx + 1}`}</span>
+                  <span className="leader-name">{s.displayName}</span>
+                  <strong className="leader-score">{s.points} pts · {s.wins}W {s.draws}D</strong>
+                </div>
+              );
+            })
+          )
+        ) : cat === "weekly-season" ? (
+          weeklySeason.length === 0 ? (
+            <p className="empty-state-note">No season XP yet this season — play any mode to earn it.</p>
+          ) : (
+            weeklySeason.map((row, idx) => {
+              const isVip = row.equippedFrame === "crown_vip";
+              const isMe = data?.viewerId === row.userId;
+              return (
+                <div key={row.userId} className={`leader-row ${isMe ? "is-me" : ""} ${isVip ? "is-vip" : ""}`}>
+                  <span className="leader-rank">{idx === 0 ? <Trophy size={15} className="text-gold" aria-hidden="true" /> : `#${idx + 1}`}</span>
+                  <span className="leader-name">{isVip && <Crown size={14} className="text-gold" aria-hidden="true" />}{row.displayName}</span>
+                  <strong className="leader-score">{row.seasonXp ?? 0} Season XP</strong>
+                </div>
+              );
+            })
+          )
+        ) : rows.length === 0 ? (
           <p className="empty-state-note">Play a ranked PvP Chess match, Sequence Echo, or Arcade game to claim #1.</p>
         ) : (
           rows.map((row, idx) => {

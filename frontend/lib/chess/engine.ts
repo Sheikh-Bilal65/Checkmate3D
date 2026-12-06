@@ -252,6 +252,9 @@ interface SearchContext {
   aborted: boolean;
   tt: Map<string, { depth: number; score: number; flag: "exact" | "lower" | "upper"; bestUci: string }>;
   killers: Map<number, string>;
+  // History heuristic: quiet moves that caused cutoffs, scored by depth^2.
+  // Cheap, safe strength gain — ordering only, never changes legality.
+  history: Map<string, number>;
 }
 
 function ttKey(game: Chess): string {
@@ -324,7 +327,12 @@ function alphaBeta(
   if (game.isCheckmate()) return game.turn() === "w" ? -99000 + ply : 99000 - ply;
   if (game.isDraw()) return 0;
   if (depth <= 0) {
-    return useQuiescence ? quiescence(game, alpha, beta, game.turn() === "w", 3, ctx) : evaluateStatic(game);
+    // Check extension: searching one ply deeper when in check avoids
+    // horizon blunders on forced lines. Capped by the caller's depth.
+    if (game.inCheck()) {
+      return alphaBeta(game, 1, ply, alpha, beta, useQuiescence, ctx);
+    }
+    return useQuiescence ? quiescence(game, alpha, beta, game.turn() === "w", 4, ctx) : evaluateStatic(game);
   }
 
   const key = ttKey(game);
@@ -338,9 +346,10 @@ function alphaBeta(
 
   const maximizing = game.turn() === "w";
   const killerUci = ctx.killers.get(ply);
+  const hist = (m: Move) => ctx.history.get(`${m.from}${m.to}${m.promotion ?? ""}`) ?? 0;
   const moves = game
     .moves({ verbose: true })
-    .sort((a, b) => scoreMoveOrder(b, cached?.bestUci, killerUci) - scoreMoveOrder(a, cached?.bestUci, killerUci));
+    .sort((a, b) => scoreMoveOrder(b, cached?.bestUci, killerUci) + hist(b) - (scoreMoveOrder(a, cached?.bestUci, killerUci) + hist(a)));
 
   const origAlpha = alpha;
   const origBeta = beta;
@@ -362,7 +371,10 @@ function alphaBeta(
       if (bestScore < beta) beta = bestScore;
     }
     if (beta <= alpha) {
-      if (!move.captured) ctx.killers.set(ply, uci);
+      if (!move.captured) {
+        ctx.killers.set(ply, uci);
+        ctx.history.set(uci, (ctx.history.get(uci) ?? 0) + depth * depth);
+      }
       break;
     }
   }
@@ -373,12 +385,39 @@ function alphaBeta(
   return bestScore;
 }
 
+// Per-tier search budgets, exported so the UI can size engine timeouts
+// (2x budget) and cap the main-thread fallback. Budgets are the same
+// values TIER_CONFIG uses for its search deadlines.
+export const ENGINE_TIER_BUDGET_MS: Record<AiTier, number> = {
+  rookie: 80,
+  club: 180,
+  tactician: 320,
+  master: 520,
+  grandmaster: 800,
+};
+
 const TIER_CONFIG: Record<AiTier, { maxDepth: number; budgetMs: number; quiescence: boolean; useBook: boolean; noiseCp: number }> = {
   rookie: { maxDepth: 1, budgetMs: 80, quiescence: false, useBook: false, noiseCp: 95 },
   club: { maxDepth: 2, budgetMs: 180, quiescence: true, useBook: false, noiseCp: 35 },
   tactician: { maxDepth: 3, budgetMs: 320, quiescence: true, useBook: true, noiseCp: 10 },
   master: { maxDepth: 4, budgetMs: 520, quiescence: true, useBook: true, noiseCp: 0 },
   grandmaster: { maxDepth: 5, budgetMs: 800, quiescence: true, useBook: true, noiseCp: 0 },
+};
+
+// Honest strength calibration — DO NOT claim GM/Stockfish strength.
+// This is a hand-written alpha-beta engine, not Stockfish. The ranges
+// below are approximate club-play estimates derived from the search
+// parameters, not measured FIDE Elo: depth-1 with +/-95cp blunder noise
+// plays like a casual beginner, depth-5 with no noise plays like a strong
+// club player. No tier is a grandmaster (a real GM is ~2500+; depth-5
+// alpha-beta on a phone-class CPU is nowhere near that). BOT_ROSTER in
+// lib/progression.ts must use TIER_STRENGTH_LABELS, never a bare Elo.
+export const TIER_STRENGTH_LABELS: Record<AiTier, { label: string; approxEloRange: string; method: string }> = {
+  rookie: { label: "Beginner", approxEloRange: "≈700–900", method: "depth 1, no quiescence, ±95cp noise" },
+  club: { label: "Club", approxEloRange: "≈1000–1200", method: "depth 2, quiescence, ±35cp noise" },
+  tactician: { label: "Strong club", approxEloRange: "≈1300–1500", method: "depth 3, book, ±10cp noise" },
+  master: { label: "Expert club", approxEloRange: "≈1600–1800", method: "depth 4, book, no noise" },
+  grandmaster: { label: "Top club", approxEloRange: "≈1800–2000", method: "depth 5, book, no noise — NOT a grandmaster" },
 };
 
 function analyzeVariantPosition(
@@ -517,6 +556,7 @@ export function analyzePosition(
     aborted: false,
     tt: new Map(),
     killers: new Map(),
+    history: new Map(),
   };
 
   const maximizing = game.turn() === "w";
