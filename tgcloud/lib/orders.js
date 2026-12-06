@@ -4,53 +4,110 @@ import { orders, players } from '../schema.js';
 import { findCatalogItem } from './catalog.js';
 import { getOrCreatePlayer, grantRankUnlocksIfEligible, normalizeUnlocked } from './profile.js';
 
-export async function fulfillStarOrder({ orderId, userId, sku, chargeId, starsAmount }) {
+// Stars order expiry: a pending order lives for 1h. Older pending orders
+// are rejected at pre-checkout and here, and never fulfilled.
+export const ORDER_EXPIRY_SEC = 60 * 60;
+
+// Fulfil a Telegram Stars payment. The pending order created by
+// createStarInvoice is the source of truth — a payment payload alone can
+// never create an order (there is no direct-insert fallback: if no pending
+// order exists, this returns NO_PENDING_ORDER and grants nothing).
+//
+// Cross-checks, in order, before any grant:
+//   1. sku exists in the server catalog (an unknown or removed sku
+//      -> UNKNOWN_SKU);
+//   2. currency is 'XTR' when provided;
+//   3. chargeId was not already processed (unique charge index);
+//   4. the pending order exists and matches: order.userId === payer,
+//      order.sku === payload sku, order.starsAmount === payment total;
+//   5. the order is not expired (> 1h old while still pending);
+//   6. the order is marked paid in one guarded step
+//      (UPDATE ... WHERE status != 'paid' RETURNING) — credit happens only
+//      if exactly that update returned 1 row, so a concurrent duplicate
+//      fulfilment cannot double-grant.
+//
+// starsSpent is incremented by the CATALOG stars amount, never by the
+// unvalidated payment amount. The sdk has no transactions, so the guarded
+// status flip + the charge-idempotency check are the atomicity mechanism.
+export async function fulfillStarOrder({ orderId, userId, sku, chargeId, starsAmount, currency }) {
   const item = findCatalogItem(sku);
   if (!item) {
     return { ok: false, reason: 'UNKNOWN_SKU' };
   }
 
-  // Strict idempotency: check if chargeId was already processed
-  const existingByCharge = await db.select().from(orders).where(eq(orders.chargeId, chargeId)).get();
-  if (existingByCharge) {
-    return { ok: true, alreadyFulfilled: true, item };
+  if (currency !== undefined && currency !== null && currency !== 'XTR') {
+    return { ok: false, reason: 'BAD_CURRENCY' };
   }
 
-  const now = Math.floor(Date.now() / 1000);
+  // Strict idempotency: check if chargeId was already processed (unique
+  // charge index on orders.chargeId). Re-check after the guarded update
+  // too — see below.
+  if (chargeId) {
+    const existingByCharge = await db.select().from(orders).where(eq(orders.chargeId, chargeId)).get();
+    if (existingByCharge) {
+      return { ok: true, alreadyFulfilled: true, item };
+    }
+  }
 
-  // Try updating an existing pending order atomically
-  const updatedOrder = await db.update(orders)
-    .set({
-      status: 'paid',
-      chargeId,
-      paidAt: now,
-    })
-    .where(and(eq(orders.orderId, orderId), ne(orders.status, 'paid')))
-    .returning()
-    .run();
+  // Load the pending order FIRST — it must already exist.
+  if (!orderId) return { ok: false, reason: 'NO_PENDING_ORDER' };
+  const pending = await db.select().from(orders).where(eq(orders.orderId, orderId)).get();
+  if (!pending) {
+    return { ok: false, reason: 'NO_PENDING_ORDER' };
+  }
+  if (pending.status === 'paid') {
+    return { ok: true, alreadyFulfilled: true, item };
+  }
+  if (pending.userId !== userId) {
+    return { ok: false, reason: 'USER_MISMATCH' };
+  }
+  if (pending.sku !== sku) {
+    return { ok: false, reason: 'SKU_MISMATCH' };
+  }
+  if (Number(pending.starsAmount) !== Number(starsAmount)) {
+    return { ok: false, reason: 'AMOUNT_MISMATCH' };
+  }
+  const now = Math.floor(Date.now() / 1000);
+  if (now - Number(pending.createdAt || 0) > ORDER_EXPIRY_SEC) {
+    return { ok: false, reason: 'ORDER_EXPIRED' };
+  }
+
+  // Mark paid + grant in one guarded step: only the caller whose UPDATE
+  // flips a pending row to 'paid' may credit the player.
+  let updatedOrder;
+  try {
+    updatedOrder = await db.update(orders)
+      .set({
+        status: 'paid',
+        chargeId,
+        paidAt: now,
+      })
+      .where(and(eq(orders.orderId, orderId), ne(orders.status, 'paid')))
+      .returning()
+      .run();
+  } catch {
+    // Most likely a unique-charge race: another fulfilment just recorded
+    // this chargeId. Re-check idempotency instead of failing the payment.
+    if (chargeId) {
+      const byCharge = await db.select().from(orders).where(eq(orders.chargeId, chargeId)).get();
+      if (byCharge) return { ok: true, alreadyFulfilled: true, item };
+    }
+    return { ok: false, reason: 'FULFIL_FAILED' };
+  }
 
   if (!updatedOrder.rows?.length) {
     const existingOrder = await db.select().from(orders).where(eq(orders.orderId, orderId)).get();
     if (existingOrder?.status === 'paid') {
       return { ok: true, alreadyFulfilled: true, item };
     }
-    await db.insert(orders)
-      .values({
-        orderId: orderId || `direct_${chargeId}`,
-        userId,
-        sku,
-        starsAmount,
-        status: 'paid',
-        chargeId,
-        createdAt: now,
-        paidAt: now,
-      })
-      .onConflictDoNothing()
-      .run();
+    return { ok: false, reason: 'NO_PENDING_ORDER' };
   }
 
   const player = await getOrCreatePlayer(userId);
   if (!player) return { ok: false, reason: 'PLAYER_ERROR' };
+
+  // Catalog stars amount — never the unvalidated payment amount.
+  const starsToRecord = item.stars;
 
   if (item.category === 'consumable') {
     const field = item.grantField;
@@ -59,7 +116,7 @@ export async function fulfillStarOrder({ orderId, userId, sku, chargeId, starsAm
       await db.update(players)
         .set({
           streakShields: sql`${players.streakShields} + ${amount}`,
-          starsSpent: sql`${players.starsSpent} + ${starsAmount}`,
+          starsSpent: sql`${players.starsSpent} + ${starsToRecord}`,
         })
         .where(eq(players.userId, userId))
         .run();
@@ -67,30 +124,23 @@ export async function fulfillStarOrder({ orderId, userId, sku, chargeId, starsAm
       await db.update(players)
         .set({
           hintsBalance: sql`${players.hintsBalance} + ${amount}`,
-          starsSpent: sql`${players.starsSpent} + ${starsAmount}`,
+          starsSpent: sql`${players.starsSpent} + ${starsToRecord}`,
         })
         .where(eq(players.userId, userId))
         .run();
-    } else if (field === 'xpSurge') {
-      const updated = await db.update(players)
-        .set({
-          totalXp: sql`${players.totalXp} + ${amount}`,
-          coins: sql`${players.coins} + 250`,
-          starsSpent: sql`${players.starsSpent} + ${starsAmount}`,
-        })
-        .where(eq(players.userId, userId))
-        .returning()
-        .run();
-      if (updated.rows?.[0]) {
-        await grantRankUnlocksIfEligible(updated.rows[0]);
-      }
+    } else {
+      // Unknown consumable grant field (the item is not in the catalog
+      // any more): the order is marked paid above, so report the failure
+      // loudly instead of silently granting nothing — support can refund
+      // via /paysupport.
+      return { ok: false, reason: 'UNKNOWN_GRANT' };
     }
   } else if (item.itemId) {
     const unlocked = normalizeUnlocked(player.unlockedItems);
     if (!unlocked.includes(item.itemId)) unlocked.push(item.itemId);
     const patch = {
       unlockedItems: unlocked,
-      starsSpent: sql`${players.starsSpent} + ${starsAmount}`,
+      starsSpent: sql`${players.starsSpent} + ${starsToRecord}`,
     };
     if (item.equipSlot) patch[item.equipSlot] = item.itemId;
     if (item.itemId === 'coach_pro') {

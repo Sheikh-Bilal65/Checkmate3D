@@ -4,6 +4,7 @@ import { players } from '../schema.js';
 import {
   extractDisplayName,
   getOrCreatePlayer,
+  maybePayReferralReward,
   publicProfile,
   telegramUserId,
   utcDay,
@@ -14,8 +15,12 @@ const REFILL_THRESHOLD = 150;
 
 export default async function (_input, ctx) {
   const userId = telegramUserId(ctx);
-  const existing = await getOrCreatePlayer(userId, extractDisplayName(ctx?.initData?.user));
+  let existing = await getOrCreatePlayer(userId, extractDisplayName(ctx?.initData?.user));
   if (!existing) throw new EndpointError('Could not load your profile.');
+  // Pay a pending referral (both sides) once this referred player
+  // qualifies (Level 2), even if getProfile was never re-called. The
+  // balance check below uses the post-payment balance.
+  existing = await maybePayReferralReward(existing);
 
   if (existing.coins >= REFILL_THRESHOLD) {
     throw new EndpointError(

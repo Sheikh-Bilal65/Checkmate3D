@@ -5,11 +5,11 @@ import confetti from "canvas-confetti";
 import { Bomb, Gem, Lock, ShieldCheck, Target } from "lucide-react";
 import { OnlineDuelPanel } from "@/components/OnlineDuelPanel";
 import type { OrbitProof } from "@/components/games/OrbitCrash3D";
-import { minesActionApi, type ApiSource } from "@/lib/api";
+import { arenaDuelApi, minesActionApi, type ApiSource } from "@/lib/api";
 import { computeMinesMultiplier } from "@/lib/localFairness";
 import { VAULT_FLOORS } from "@/lib/progression";
 import { sounds } from "@/lib/sound";
-import type { PlayerProfile } from "@/lib/telegram";
+import type { ArcadeDuel, PlayerProfile } from "@/lib/telegram";
 
 interface VaultMines3DProps {
   source: ApiSource;
@@ -41,6 +41,30 @@ export function VaultMines3D({
   const [proof, setProof] = useState<OrbitProof | null>(null);
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState("");
+
+  // Mines duel: the board is played through the server-recorded duel
+  // actions (duelMinesReveal / duelMinesCashout). The server never sends
+  // mine positions to the client, so a duel board shows only your own
+  // revealed tiles. Solo mode below is unchanged.
+  const [activeDuel, setActiveDuel] = useState<ArcadeDuel | null>(null);
+  const [duelBoard, setDuelBoard] = useState(false);
+
+  const armDuelBoard = (duel: ArcadeDuel | null) => {
+    setActiveDuel(duel);
+    if (duel && duel.status === "active") {
+      // Don't hijack a solo board that is already in play.
+      if (status === "active" && gameId) return;
+      setDuelBoard(true);
+      setGameId(null);
+      setRevealedTiles([]);
+      setMinePositions([]);
+      setBustedTile(null);
+      setStatus("active");
+      setBanner(`1v1 Duel board live (${duel.mineCount ?? 5} Mines)! Reveal gems — cash out before you hit a mine.`);
+    } else {
+      setDuelBoard(false);
+    }
+  };
 
   // Resume active Mines board if user closed/reopened Mini App
   useEffect(() => {
@@ -85,6 +109,7 @@ export function VaultMines3D({
     setBanner("");
     setBustedTile(null);
     setMinePositions([]);
+    setDuelBoard(false);
     try {
       const res = await minesActionApi(source, { action: "start", wager, mineCount });
       if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
@@ -106,7 +131,41 @@ export function VaultMines3D({
   };
 
   const handleTileClick = async (tileIdx: number) => {
-    if (busy || status !== "active" || !gameId || revealedTiles.includes(tileIdx)) return;
+    if (busy || status !== "active" || revealedTiles.includes(tileIdx)) return;
+    // Duel board: every reveal is validated server-side; the client never
+    // sees the mine positions.
+    if (duelBoard && activeDuel) {
+      setBusy(true);
+      try {
+        const res = await arenaDuelApi(source, { action: "duelMinesReveal", duelId: activeDuel.duelId, tile: tileIdx });
+        if (res.duel) setActiveDuel(res.duel as ArcadeDuel);
+        const nextRev = Array.isArray(res.revealedTiles) ? (res.revealedTiles as number[]) : [...revealedTiles, tileIdx];
+        setRevealedTiles(nextRev);
+        if (res.hitMine) {
+          sounds.playMineBlast();
+          setStatus("busted");
+          setBustedTile(tileIdx);
+          setMinePositions([tileIdx]);
+          setBanner(`Mine detonated! Duel score: ${res.score} safe reveals.`);
+          setDuelBoard(false);
+        } else {
+          sounds.playGemReveal(nextRev.length);
+          if (res.done) {
+            setStatus("cashed");
+            setBanner(`Board cleared! Duel score: ${res.score} safe reveals.`);
+            sounds.playWin();
+            void confetti({ particleCount: 80, spread: 75, origin: { y: 0.6 }, colors: ["#a4eb67", "#f0c44d"] });
+            setDuelBoard(false);
+          }
+        }
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : "Tile reveal failed.");
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+    if (!gameId) return;
     setBusy(true);
     try {
       const res = await minesActionApi(source, { action: "reveal", gameId, tile: tileIdx });
@@ -157,7 +216,26 @@ export function VaultMines3D({
   };
 
   const handleCashout = async () => {
-    if (busy || status !== "active" || !gameId || revealedTiles.length === 0) return;
+    if (busy || status !== "active" || revealedTiles.length === 0) return;
+    // Duel board: cash out through the server-recorded duel action.
+    if (duelBoard && activeDuel) {
+      setBusy(true);
+      try {
+        const res = await arenaDuelApi(source, { action: "duelMinesCashout", duelId: activeDuel.duelId });
+        if (res.duel) setActiveDuel(res.duel as ArcadeDuel);
+        setStatus("cashed");
+        setBanner(`Vault Secured! Duel score: ${res.score} safe reveals.`);
+        sounds.playWin();
+        void confetti({ particleCount: 60, spread: 65, origin: { y: 0.6 }, colors: ["#a4eb67", "#f0c44d"] });
+        setDuelBoard(false);
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : "Cashout failed.");
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+    if (!gameId) return;
     setBusy(true);
     try {
       const res = await minesActionApi(source, { action: "cashout", gameId });
@@ -324,7 +402,7 @@ export function VaultMines3D({
             disabled={busy || revealedTiles.length === 0}
             onClick={handleCashout}
           >
-            Cash Out {potentialPayout} Coins ({revealedTiles.length} Gems)
+            {duelBoard ? `Cash Out Duel (${revealedTiles.length} Gems)` : `Cash Out ${potentialPayout} Coins (${revealedTiles.length} Gems)`}
           </button>
         ) : (
           <button
@@ -344,15 +422,19 @@ export function VaultMines3D({
         profile={profile}
         botUsername={botUsername}
         extraConfig={{ mineCount }}
-        activePlayScore={status === "cashed" ? currentMult : status === "busted" ? 0 : null}
-        playScoreLabel="Mult"
         onProfileUpdate={onProfileUpdate}
+        onActiveDuelChange={(duel) => armDuelBoard(duel)}
         onDuelStarted={(duel) => {
-          const mc = Number((duel.configJson?.mineCount as number) || 5);
+          const mc = Number(duel.mineCount ?? 5);
           if (!unlockedNineMines && mc >= 9) setMineCount(7);
           else setMineCount(mc);
-          setStatus("idle");
-          setBanner(`1v1 Duel Ready (${mc} Mines)! Unlock Vault & survive higher than your rival.`);
+          if (duel.status === "active") {
+            armDuelBoard(duel);
+          } else {
+            setActiveDuel(duel);
+            setStatus("idle");
+            setBanner(`1v1 Duel Ready (${mc} Mines)! Waiting for your rival to join — then reveal gems on the duel board.`);
+          }
         }}
         onNotify={onNotify}
       />

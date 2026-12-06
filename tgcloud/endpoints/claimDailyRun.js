@@ -5,6 +5,7 @@ import {
   extractDisplayName,
   getOrCreatePlayer,
   grantRankUnlocksIfEligible,
+  maybePayReferralReward,
   publicProfile,
   telegramUserId,
   utcDay,
@@ -16,8 +17,11 @@ const DAILY_COINS = 120;
 
 export default async function (_input, ctx) {
   const userId = telegramUserId(ctx);
-  const existing = await getOrCreatePlayer(userId, extractDisplayName(ctx?.initData?.user));
+  let existing = await getOrCreatePlayer(userId, extractDisplayName(ctx?.initData?.user));
   if (!existing) throw new EndpointError('Could not load your Checkmate3D profile.');
+  // Pay a pending referral (both sides) once this referred player
+  // qualifies (Level 2), even if getProfile was never re-called.
+  existing = await maybePayReferralReward(existing);
 
   const today = utcDay();
   const yesterday = yesterdayUtcDay();

@@ -101,6 +101,10 @@ export interface ArcadeDuel {
   gameType: "mines" | "orbit" | "pulse";
   seed?: string;
   serverSeedHash: string;
+  // Public duel fields returned by the server (tgcloud/endpoints/arenaDuel.js
+  // publicDuel): the server never returns seed/configJson, only these.
+  mineCount?: number | null;
+  subMode?: "sequence" | "sprint" | null;
   configJson: {
     mineCount?: number;
     minePositions?: number[];
@@ -188,6 +192,51 @@ export function callTelegramServerless<T>(name: string, input: Record<string, un
       else resolve(result as T);
     });
   });
+}
+
+// Telegram BackButton helpers. setupBackButton shows the native back button
+// and wires it to onBack(): returning true means the app handled the back
+// navigation (e.g. went back a tab) and the button stays visible; returning
+// false means we are at the root, so the button is hidden. Returns a cleanup
+// that hides the button and detaches the handler. Everything is guarded so
+// it is a no-op when tg.BackButton is absent (e.g. local demo mode).
+let backButtonHandler: (() => void) | null = null;
+
+export function setupBackButton(onBack: () => boolean): () => void {
+  const bb = getTelegramWebApp()?.BackButton;
+  if (!bb?.show || !bb.onClick) return () => undefined;
+  if (backButtonHandler && bb.offClick) {
+    try {
+      bb.offClick(backButtonHandler);
+    } catch {
+      // Ignore detach errors; the old handler is replaced below.
+    }
+  }
+  backButtonHandler = () => {
+    let handled = false;
+    try {
+      handled = onBack();
+    } catch {
+      handled = false;
+    }
+    if (!handled) hideBackButton();
+  };
+  bb.onClick(backButtonHandler);
+  bb.show();
+  return hideBackButton;
+}
+
+export function hideBackButton(): void {
+  const bb = getTelegramWebApp()?.BackButton;
+  if (backButtonHandler && bb?.offClick) {
+    try {
+      bb.offClick(backButtonHandler);
+    } catch {
+      // Ignore detach errors.
+    }
+    backButtonHandler = null;
+  }
+  bb?.hide?.();
 }
 
 export function getStartParam(): string {

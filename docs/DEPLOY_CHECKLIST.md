@@ -1,0 +1,54 @@
+# Deploy checklist — Checkmate3D Telegram Mini App
+
+Fill in every blank from real values. Never invent a URL, username, token
+or charge ID — leave a blank empty until it is real.
+
+## Bot & app identity
+
+- Bot username: ____
+- Bot token set in tgcloud env (`TELEGRAM_BOT_TOKEN`): ____ (yes/no — never paste the token here)
+- `MINI_APP_URL` in `tgcloud/lib/config.js`: ____
+- tgcloud push output URL: ____
+
+## BotFather setup
+
+- Main Mini App URL set (must match `MINI_APP_URL` above): ____
+- Menu Button set (opens the Mini App): ____
+- Commands set — `/play /chess /shop /terms /privacy /paysupport`: ____
+- Short description set: ____
+
+## Deploy
+
+- `npm run telegram:deploy` run (build + `tgcloud push` + `tgcloud migrate`): ____
+- `tgcloud migrate` run (schema applied): ____
+- Fail-loud MINI_APP_URL check: `assertMiniAppUrlConfigured()` in
+  `tgcloud/lib/config.js` passes (throws while the value is still the
+  `https://app<your-app-id>.tgcloud.ai/` placeholder — replace it with the
+  URL printed by `tgcloud push` first, then re-run): ____
+  - Or run the reminder script: `npm run telegram:verify`
+
+## Payments (Stars test)
+
+- Stars test purchase — charge ID: ____
+- Stars test purchase — SKU: ____
+- Fulfilment confirmed (item in inventory, order `paid`): ____
+- Pre-checkout rejection tested (wrong amount / expired order): ____
+- `/paysupport` shows the test order: ____
+
+## Post-deploy smoke (do all of these in the live Mini App)
+
+- [ ] Open the Mini App from the bot (`/play`) — loads
+- [ ] Play a bot game (AI ladder) — moves validate, result pays once
+- [ ] Play a PvP quickMatch — 25-coin stake deducted, Elo-banded join
+- [ ] Claim daily (+120 coins) — pays once per UTC day
+- [ ] Open the shop — catalog loads, XP Surge absent, VIP shows cosmetic-only
+- [ ] BackButton tested on Android: ____
+- [ ] `/terms` states: no paid XP, no real-money wagering, Coins/XP have zero cash value, VIP cosmetic-only: ____
+
+## Notes
+
+- `MINI_APP_URL` must be replaced by hand after `tgcloud push` prints the
+  real URL; the deploy script cannot guess it. Until then the bot falls
+  back to `t.me/<bot>?startapp=...` deep links where available.
+- If a smoke step fails, do not work around it in the client — fix the
+  server endpoint and re-run `npm run telegram:deploy`.

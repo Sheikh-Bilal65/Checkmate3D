@@ -1,3 +1,12 @@
+// DEPLOY CHECKLIST — BotFather Main Mini App URL, Menu Button, commands,
+// Stars test — see docs/DEPLOY_CHECKLIST.md, with blanks only.
+// Nothing in this file invents a real URL: MINI_APP_URL stays a placeholder
+// until `npm run telegram:deploy` prints the real tgcloud URL, and
+// assertMiniAppUrlConfigured() below fails loudly if anyone deploys (or
+// smoke-tests) while it is still a placeholder. The /start handler does
+// NOT call it — that would break /start before setup — instead
+// telegram:deploy must run it as a post-deploy smoke check
+// (see docs/DEPLOY_CHECKLIST.md and the telegram:verify script).
 import { api, db } from 'sdk';
 import { eq } from 'sdk/db';
 import { botMeta } from '../schema.js';
@@ -8,6 +17,22 @@ export const MINI_APP_URL = 'https://app<your-app-id>.tgcloud.ai/';
 
 export function isMiniAppUrlConfigured() {
   return MINI_APP_URL.startsWith('https://') && !MINI_APP_URL.includes('<');
+}
+
+// Fail-loud post-deploy smoke check. Throws if MINI_APP_URL is still the
+// placeholder above. Run it after `tgcloud push` prints the real URL and
+// the value has been replaced — never before setup, and never from the
+// /start handler (that would break /start for every user pre-setup).
+export function assertMiniAppUrlConfigured() {
+  if (!isMiniAppUrlConfigured()) {
+    throw new Error(
+      'MINI_APP_URL is still the placeholder in tgcloud/lib/config.js (MINI_APP_URL export, line 16): '
+      + 'replace it with the https://app<id>.tgcloud.ai/ URL printed by `tgcloud push`, '
+      + 'set the same URL as the Main Mini App URL in @BotFather, then re-run the '
+      + 'post-deploy smoke check in docs/DEPLOY_CHECKLIST.md.'
+    );
+  }
+  return true;
 }
 
 export async function getBotUsername() {

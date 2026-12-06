@@ -22,6 +22,10 @@ export default async function (input, ctx) {
     }
   }
 
+  // Pending order, created now with createdAt. It lives for 1h
+  // (ORDER_EXPIRY_SEC in lib/orders.js): pre_checkout_query and
+  // fulfillStarOrder both reject it once older than that, and a payment
+  // payload alone can never create an order.
   const orderId = `ord_${Date.now()}_${randomHex(6)}`;
   const now = Math.floor(Date.now() / 1000);
 
@@ -36,6 +40,9 @@ export default async function (input, ctx) {
     })
     .run();
 
+  // The invoice payload carries { orderId, sku, userId } so the payment
+  // handlers can cross-check the payment against this pending order, and
+  // the price comes from the server catalog (item.stars), never the client.
   const payload = JSON.stringify({ orderId, sku: item.sku, userId });
 
   const invoiceLink = await api.createInvoiceLink({

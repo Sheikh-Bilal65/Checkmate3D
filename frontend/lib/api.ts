@@ -23,6 +23,7 @@ import {
   utcDay,
 } from "@/lib/localFairness";
 import { initialFenForVariant } from "@/lib/chess/variants";
+import { CHESS_PUZZLES, getDailyPuzzle } from "@/lib/chess/puzzles";
 import { MISSIONS, ORBIT_SECTORS, PULSE_STAGES, VAULT_FLOORS } from "@/lib/progression";
 import { broadcastSync } from "@/lib/accounts";
 import {
@@ -58,19 +59,33 @@ export interface LeaderboardResponse {
   sequence: LeaderboardEntry[];
 }
 
-function withVipXp(p: PlayerProfile, baseXp: number): number {
-  if (baseXp <= 0) return 0;
-  return p.equippedFrame === "crown_vip" ? Math.ceil(baseXp * 1.25) : baseXp;
+// Single source of truth for the daily emergency coin refill. The server
+// grants the same amount (tgcloud/endpoints/claimDailyCoins.js:
+// DAILY_COIN_GRANT = 120) and claimDailyCoinsApi returns the granted amount;
+// UI copy must use this constant / the returned `granted` value, never +400.
+export const DAILY_REFILL_COINS = 120;
+
+function withVipXp(_p: PlayerProfile, baseXp: number): number {
+  // VIP is cosmetic-only: the Crown VIP frame grants no XP bonus. Any
+  // caller that used to inflate XP for crown_vip owners now gets base XP.
+  return Math.max(0, baseXp);
 }
 
 export async function getInitialSession(startParam = ""): Promise<{
   source: ApiSource;
-  profile: PlayerProfile;
+  profile: PlayerProfile | null;
   catalog: CatalogItem[];
   botUsername: string;
+  error?: string;
 }> {
   const tg = getTelegramWebApp();
   const tgName = tg?.initDataUnsafe?.user?.first_name?.slice(0, 24) || "Guest";
+  // A Telegram WebApp object being present means we were opened inside
+  // Telegram: never silently fall back to a writable local profile there.
+  // Only a plain browser with no Telegram WebApp at all is a genuine
+  // outside-Telegram open, and that is the only case that gets the local
+  // demo profile (the UI must label it as a demo that does not sync).
+  const openedInsideTelegram = Boolean(tg);
 
   if (isTelegramServerlessReady()) {
     try {
@@ -81,9 +96,25 @@ export async function getInitialSession(startParam = ""): Promise<{
       }>("getProfile", { startParam });
       saveLocalProfile(res.profile);
       return { source: "telegram", ...res };
-    } catch {
-      // Fall back to local web accounts mode
+    } catch (err) {
+      return {
+        source: "telegram",
+        profile: null,
+        catalog: [],
+        botUsername: "",
+        error: err instanceof Error ? err.message : "Could not load your Telegram profile. Check your connection and tap Retry.",
+      };
     }
+  }
+
+  if (openedInsideTelegram) {
+    return {
+      source: "telegram",
+      profile: null,
+      catalog: [],
+      botUsername: "",
+      error: "Telegram session is unavailable (no initData). Open the app from Telegram and tap Retry.",
+    };
   }
 
   return {
@@ -157,12 +188,12 @@ export async function claimDailyCoinsApi(source: ApiSource) {
   const next = saveLocalProfile(
     {
       ...current,
-      coins: current.coins + 120,
+      coins: current.coins + DAILY_REFILL_COINS,
       dailyRefillClaimed: true,
     },
     { lastRefillDay: today }
   );
-  return { profile: next, granted: 120, alreadyClaimed: false };
+  return { profile: next, granted: DAILY_REFILL_COINS, alreadyClaimed: false };
 }
 
 export async function equipItemApi(source: ApiSource, slot: string, itemId: string) {
@@ -211,8 +242,10 @@ export async function progressionActionApi(source: ApiSource, payload: Record<st
       if (item.grantField === "streakShields") next.streakShields += amount;
       else if (item.grantField === "hintsBalance") next.hintsBalance += amount;
       else if (item.grantField === "xpSurge") {
-        next.totalXp += withVipXp(current, amount);
-        next.coins += 300;
+        // XP Surge no longer exists: the pack was removed from the catalog.
+        // Never grant its +180 XP / +300 coins, even if a stale local
+        // profile somehow still references it. Demo-only, never synced.
+        throw new Error("XP Surge is no longer available.");
       }
     } else if (item.itemId) {
       next.unlockedItems = [...next.unlockedItems, item.itemId];
@@ -247,6 +280,11 @@ export async function progressionActionApi(source: ApiSource, payload: Record<st
   throw new Error("Unsupported progression action");
 }
 
+// Local demo session state (in-memory only, never synced). Puzzle Rush
+// answers accumulate here so the local finish step can pay out like the
+// server does from its own rush transcript.
+const localRushSessions = new Map<string, { score: number; index: number }>();
+
 export async function chessActionApi(source: ApiSource, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
   if (source === "telegram") {
     return callTelegramServerless<Record<string, unknown>>("chessAction", payload);
@@ -262,6 +300,10 @@ export async function chessActionApi(source: ApiSource, payload: Record<string, 
     return { profile: next };
   }
 
+  // Local demo branch: solvePuzzle. Demo-only, never synced — the reward
+  // here only touches localStorage; in Telegram mode the payload is
+  // forwarded to the server, which checks the move against its own copy of
+  // the solution and pays once per puzzleId.
   if (action === "solvePuzzle") {
     const isFirst = !current.dailyPuzzleClaimed;
     const xpGain = withVipXp(current, isFirst ? 35 : 8);
@@ -279,21 +321,65 @@ export async function chessActionApi(source: ApiSource, payload: Record<string, 
     return { profile: next, xpGain, coinGain, dailyBonus: isFirst };
   }
 
-  if (action === "recordPuzzleRush") {
-    const score = Math.max(0, Math.min(60, Math.floor(Number(payload.score || 0))));
-    const xpGain = withVipXp(current, score >= 3 ? Math.min(90, score * 6) : score * 2);
-    const coinGain = score >= 3 ? Math.min(220, score * 14) : 0;
-    const next = saveLocalProfile({
-      ...current,
-      puzzlesSolved: current.puzzlesSolved + score,
-      bestPuzzleRush: Math.max(current.bestPuzzleRush, score),
-      totalXp: current.totalXp + xpGain,
-      coins: current.coins + coinGain,
-    });
-    return { profile: next, xpGain, coinGain, score };
+  // Local demo branches for the new server-recorded chess sessions.
+  // Demo-only, never synced: they only touch localStorage. In Telegram
+  // mode these actions are forwarded to the server above.
+  if (action === "startAiGame") {
+    const botId = typeof payload.botId === "string" ? payload.botId : "";
+    const variant = (typeof payload.variant === "string" ? payload.variant : "standard") as ChessVariant;
+    return { sessionId: `local_ai_${Date.now()}_${randomHex(4)}`, botId, variant, fen: initialFenForVariant(variant) };
+  }
+
+  if (action === "moveAi") {
+    return { sessionId: String(payload.sessionId || ""), fen: "", isGameOver: false, winner: "", endReason: "", outcome: "" };
+  }
+
+  if (action === "resignAi") {
+    return { sessionId: String(payload.sessionId || ""), outcome: "loss", resigned: true };
+  }
+
+  if (action === "startPuzzle") {
+    const puzzleId = typeof payload.puzzleId === "string" ? payload.puzzleId : "";
+    const puzzle = CHESS_PUZZLES.find((p) => p.id === puzzleId) || getDailyPuzzle();
+    return { sessionId: `local_pz_${Date.now()}_${randomHex(4)}`, puzzleId: puzzle.id, fen: puzzle.fen, title: puzzle.title, theme: puzzle.theme, hint: puzzle.hint };
+  }
+
+  if (action === "startRush") {
+    const sessionId = `local_rush_${Date.now()}_${randomHex(4)}`;
+    localRushSessions.set(sessionId, { score: 0, index: 0 });
+    return { sessionId, index: 0, total: 10, puzzle: null };
+  }
+
+  if (action === "answerRush") {
+    const sessionId = String(payload.sessionId || "");
+    const state = localRushSessions.get(sessionId) || { score: 0, index: 0 };
+    if (payload.correct) state.score += 1;
+    state.index += 1;
+    localRushSessions.set(sessionId, state);
+    if (payload.finish) {
+      // Demo-only rush payout, mirroring the old local economics; the
+      // server pays a rush only once per UTC day, from its own transcript.
+      const score = state.score;
+      const xpGain = score >= 3 ? Math.min(90, score * 6) : score * 2;
+      const coinGain = score >= 3 ? Math.min(220, score * 14) : 0;
+      localRushSessions.delete(sessionId);
+      const next = saveLocalProfile({
+        ...current,
+        puzzlesSolved: current.puzzlesSolved + score,
+        bestPuzzleRush: Math.max(current.bestPuzzleRush, score),
+        totalXp: current.totalXp + xpGain,
+        coins: current.coins + coinGain,
+      });
+      return { correct: Boolean(payload.correct), score, index: state.index, finished: true, nextFen: null, nextPuzzle: null, xpGain, coinGain, profile: next };
+    }
+    return { correct: Boolean(payload.correct), score: state.score, index: state.index, finished: false, nextFen: null, nextPuzzle: null, xpGain: 0, coinGain: 0, profile: current };
   }
 
   if (action === "recordAiResult") {
+    // Local demo branch: the caller passes outcome/moveCount/botId because
+    // there is no server transcript in demo mode. Demo-only, never synced.
+    // In Telegram mode recordAiResult takes ONLY { sessionId } and the
+    // server replays its stored transcript; extra fields are never sent.
     const outcome = payload.outcome;
     const moveCount = Math.floor(Number(payload.moveCount || 0));
     const botId = typeof payload.botId === "string" ? payload.botId : "";
@@ -510,6 +596,53 @@ export async function chessActionApi(source: ApiSource, payload: Record<string, 
   throw new Error("Unsupported local chess action");
 }
 
+// Local demo duel helpers. Demo-only, never synced: the local duel's
+// configJson lives in localStorage and mirrors what the server keeps
+// server-side (mine positions, crash point, pulse sequence). The game
+// components never read it — only these demo branches do.
+function settleLocalDuelIfReady(duel: ArcadeDuel): ArcadeDuel {
+  if (duel.creatorScore < 0 || duel.challengerScore < 0 || duel.status === "finished") return duel;
+  let winnerId = 0;
+  if (duel.gameType === "pulse" && duel.configJson.subMode === "sprint") {
+    if (duel.creatorScore < duel.challengerScore) winnerId = duel.creatorId;
+    else if (duel.challengerScore < duel.creatorScore) winnerId = duel.challengerId;
+  } else if (duel.creatorScore > duel.challengerScore) {
+    winnerId = duel.creatorId;
+  } else if (duel.challengerScore > duel.creatorScore) {
+    winnerId = duel.challengerId;
+  }
+  const finished: ArcadeDuel = { ...duel, status: "finished", winnerId, version: duel.version + 1 };
+  const pot = duel.wager * 2;
+  if (winnerId === 0) {
+    const p1 = getLocalProfileById(duel.creatorId);
+    const p2 = getLocalProfileById(duel.challengerId);
+    saveLocalProfile({ ...p1, coins: p1.coins + duel.wager, totalXp: p1.totalXp + 10 });
+    saveLocalProfile({ ...p2, coins: p2.coins + duel.wager, totalXp: p2.totalXp + 10 });
+  } else {
+    const winProf = getLocalProfileById(winnerId);
+    saveLocalProfile({ ...winProf, coins: winProf.coins + pot, totalXp: winProf.totalXp + 35 });
+  }
+  return finished;
+}
+
+function loadLocalDuelForPlay(duelId: string, userId: number, gameType: string) {
+  const all = getLocalArcadeDuels();
+  const idx = all.findIndex((d) => d.duelId === duelId);
+  if (idx < 0) throw new Error("Duel not found.");
+  const duel = all[idx];
+  if (duel.creatorId !== userId && duel.challengerId !== userId) throw new Error("You are not a participant in this duel.");
+  if (duel.status !== "active") throw new Error("This duel is not active.");
+  if (duel.gameType !== gameType) throw new Error("This duel is a different game.");
+  return { all, idx, duel };
+}
+
+function saveLocalDuel(all: ArcadeDuel[], idx: number, duel: ArcadeDuel): ArcadeDuel {
+  all[idx] = duel;
+  saveLocalArcadeDuels(all);
+  broadcastSync("duel_update", { duelId: duel.duelId });
+  return duel;
+}
+
 export async function arenaDuelApi(source: ApiSource, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
   if (source === "telegram") {
     return callTelegramServerless<Record<string, unknown>>("arenaDuel", payload);
@@ -549,6 +682,10 @@ export async function arenaDuelApi(source: ApiSource, payload: Record<string, un
       gameType,
       seed,
       serverSeedHash,
+      // Mirror the server's public duel shape: mineCount/subMode at top
+      // level, so components never need to read configJson.
+      mineCount: typeof configJson.mineCount === "number" ? configJson.mineCount : null,
+      subMode: configJson.subMode === "sprint" ? "sprint" : configJson.subMode === "sequence" ? "sequence" : null,
       configJson,
       creatorId: current.userId,
       creatorName: current.displayName,
@@ -582,52 +719,165 @@ export async function arenaDuelApi(source: ApiSource, payload: Record<string, un
     return { duel: all[idx], profile: nextProf };
   }
 
-  if (action === "submit") {
-    const all = getLocalArcadeDuels();
-    const idx = all.findIndex((d) => d.duelId === payload.duelId);
-    if (idx < 0) throw new Error("Duel not found.");
-    const d = all[idx];
-    const score = Math.max(0, Number(payload.score || 0));
-    const isCreator = d.creatorId === current.userId;
-    const nextDuel: ArcadeDuel = {
-      ...d,
-      creatorScore: isCreator ? score : d.creatorScore,
-      challengerScore: !isCreator ? score : d.challengerScore,
-      version: d.version + 1,
-    };
-
-    if (nextDuel.creatorScore >= 0 && nextDuel.challengerScore >= 0) {
-      nextDuel.status = "finished";
-      if (d.gameType === "pulse" && d.configJson.subMode === "sprint") {
-        nextDuel.winnerId =
-          nextDuel.creatorScore < nextDuel.challengerScore
-            ? d.creatorId
-            : nextDuel.challengerScore < nextDuel.creatorScore
-              ? d.challengerId
-              : 0;
-      } else {
-        nextDuel.winnerId =
-          nextDuel.creatorScore > nextDuel.challengerScore
-            ? d.creatorId
-            : nextDuel.challengerScore > nextDuel.creatorScore
-              ? d.challengerId
-              : 0;
-      }
-      const pot = d.wager * 2;
-      if (nextDuel.winnerId === 0) {
-        const p1 = getLocalProfileById(d.creatorId);
-        const p2 = getLocalProfileById(d.challengerId);
-        saveLocalProfile({ ...p1, coins: p1.coins + d.wager, totalXp: p1.totalXp + 10 });
-        saveLocalProfile({ ...p2, coins: p2.coins + d.wager, totalXp: p2.totalXp + 10 });
-      } else {
-        const winProf = getLocalProfileById(nextDuel.winnerId);
-        saveLocalProfile({ ...winProf, coins: winProf.coins + pot, totalXp: winProf.totalXp + withVipXp(winProf, 35) });
+  // Server-recorded duel play (local demo mirrors). Demo-only, never
+  // synced. The old `submit` action (client-supplied score) is deleted
+  // server-side and removed here too: scores come only from these play
+  // actions, validated against the stored duel config.
+  if (action === "duelMinesReveal") {
+    const { all, idx, duel } = loadLocalDuelForPlay(String(payload.duelId || ""), current.userId, "mines");
+    const cfg = (duel.configJson || {}) as Record<string, unknown>;
+    const isCreator = duel.creatorId === current.userId;
+    if (Boolean(isCreator ? cfg.doneCreator : cfg.doneChallenger)) return { duel, done: true };
+    const tile = Math.floor(Number(payload.tile ?? -1));
+    if (!Number.isInteger(tile) || tile < 0 || tile >= 25) throw new Error("Invalid tile index.");
+    const mines = Array.isArray(cfg.minePositions) ? (cfg.minePositions as number[]) : [];
+    const revealedKey = isCreator ? "revealedCreator" : "revealedChallenger";
+    const doneKey = isCreator ? "doneCreator" : "doneChallenger";
+    const revealed = Array.isArray(cfg[revealedKey]) ? [...(cfg[revealedKey] as number[])] : [];
+    if (revealed.includes(tile)) throw new Error("Tile already revealed.");
+    const hitMine = mines.includes(tile);
+    let done = false;
+    let nextScore = -1;
+    let nextRevealed = revealed;
+    if (hitMine) {
+      nextScore = revealed.length;
+      done = true;
+    } else {
+      nextRevealed = [...revealed, tile];
+      if (nextRevealed.length >= 25 - mines.length) {
+        nextScore = nextRevealed.length;
+        done = true;
       }
     }
-    all[idx] = nextDuel;
-    saveLocalArcadeDuels(all);
-    broadcastSync("duel_update", { duelId: nextDuel.duelId });
-    return { duel: nextDuel, profile: getLocalProfile() };
+    const nextCfg = { ...cfg, [revealedKey]: nextRevealed, [doneKey]: done } as ArcadeDuel["configJson"];
+    let updated: ArcadeDuel = { ...duel, configJson: nextCfg, version: duel.version + 1 };
+    if (done) {
+      updated = settleLocalDuelIfReady({ ...updated, creatorScore: isCreator ? nextScore : duel.creatorScore, challengerScore: !isCreator ? nextScore : duel.challengerScore });
+    }
+    saveLocalDuel(all, idx, updated);
+    return { duel: updated, hitMine, tile, revealedTiles: nextRevealed, score: done ? nextScore : nextRevealed.length, done };
+  }
+
+  if (action === "duelMinesCashout") {
+    const { all, idx, duel } = loadLocalDuelForPlay(String(payload.duelId || ""), current.userId, "mines");
+    const cfg = (duel.configJson || {}) as Record<string, unknown>;
+    const isCreator = duel.creatorId === current.userId;
+    if (Boolean(isCreator ? cfg.doneCreator : cfg.doneChallenger)) return { duel, done: true };
+    const revealedKey = isCreator ? "revealedCreator" : "revealedChallenger";
+    const doneKey = isCreator ? "doneCreator" : "doneChallenger";
+    const revealed = Array.isArray(cfg[revealedKey]) ? (cfg[revealedKey] as number[]) : [];
+    const score = revealed.length;
+    const nextCfg = { ...cfg, [doneKey]: true } as ArcadeDuel["configJson"];
+    const updated = settleLocalDuelIfReady({
+      ...duel,
+      configJson: nextCfg,
+      creatorScore: isCreator ? score : duel.creatorScore,
+      challengerScore: !isCreator ? score : duel.challengerScore,
+      version: duel.version + 1,
+    });
+    saveLocalDuel(all, idx, updated);
+    return { duel: updated, score, done: true };
+  }
+
+  if (action === "duelOrbitCashout") {
+    const { all, idx, duel } = loadLocalDuelForPlay(String(payload.duelId || ""), current.userId, "orbit");
+    const cfg = (duel.configJson || {}) as Record<string, unknown>;
+    const isCreator = duel.creatorId === current.userId;
+    if (Boolean(isCreator ? cfg.doneCreator : cfg.doneChallenger)) return { duel, done: true };
+    const crash = Number(cfg.crashMultiplier);
+    const requested = Number(payload.cashoutMultiplier ?? 0);
+    if (!Number.isFinite(requested) || requested < 1.01) throw new Error("Cashout multiplier must be at least 1.01x.");
+    const cashout = Number(requested.toFixed(2));
+    const score = cashout <= crash ? cashout : 0;
+    const doneKey = isCreator ? "doneCreator" : "doneChallenger";
+    const nextCfg = { ...cfg, [doneKey]: true } as ArcadeDuel["configJson"];
+    const updated = settleLocalDuelIfReady({
+      ...duel,
+      configJson: nextCfg,
+      creatorScore: isCreator ? score : duel.creatorScore,
+      challengerScore: !isCreator ? score : duel.challengerScore,
+      version: duel.version + 1,
+    });
+    saveLocalDuel(all, idx, updated);
+    return { duel: updated, score, crashed: score === 0, done: true };
+  }
+
+  if (action === "duelOrbitProbe") {
+    const { all, idx, duel } = loadLocalDuelForPlay(String(payload.duelId || ""), current.userId, "orbit");
+    const cfg = (duel.configJson || {}) as Record<string, unknown>;
+    const isCreator = duel.creatorId === current.userId;
+    if (Boolean(isCreator ? cfg.doneCreator : cfg.doneChallenger)) return { duel, crashed: false, done: true };
+    const crash = Number(cfg.crashMultiplier);
+    const currentMult = Number(payload.currentMultiplier ?? 1);
+    if (!Number.isFinite(crash) || !Number.isFinite(currentMult) || currentMult < crash) {
+      return { duel, crashed: false, done: false };
+    }
+    const doneKey = isCreator ? "doneCreator" : "doneChallenger";
+    const nextCfg = { ...cfg, [doneKey]: true } as ArcadeDuel["configJson"];
+    const updated = settleLocalDuelIfReady({
+      ...duel,
+      configJson: nextCfg,
+      creatorScore: isCreator ? 0 : duel.creatorScore,
+      challengerScore: !isCreator ? 0 : duel.challengerScore,
+      version: duel.version + 1,
+    });
+    saveLocalDuel(all, idx, updated);
+    return { duel: updated, crashed: true, done: true, score: 0 };
+  }
+
+  if (action === "duelPulseTaps") {
+    const { all, idx, duel } = loadLocalDuelForPlay(String(payload.duelId || ""), current.userId, "pulse");
+    const cfg = (duel.configJson || {}) as Record<string, unknown>;
+    const isCreator = duel.creatorId === current.userId;
+    if (Boolean(isCreator ? cfg.doneCreator : cfg.doneChallenger)) return { duel, done: true };
+    const doneKey = isCreator ? "doneCreator" : "doneChallenger";
+    const taps = Array.isArray(payload.taps) ? (payload.taps as unknown[]) : [];
+    let score = 0;
+    let avgMs = 0;
+    let clean = false;
+    if (cfg.subMode === "sequence") {
+      const sequence = Array.isArray(cfg.sequence) ? (cfg.sequence as number[]) : [];
+      for (let i = 0; i < Math.min(taps.length, sequence.length, 25); i += 1) {
+        if (Number(taps[i]) === Number(sequence[i])) score += 1;
+        else break;
+      }
+    } else {
+      // Sprint: the caller passes the challenge schedule it received from
+      // startPulseChallenge (local demo only; the server re-derives it
+      // from its stored challenge and ignores this field).
+      const schedule = Array.isArray(payload.schedule)
+        ? (payload.schedule as Array<{ atMs?: number }>)
+        : [];
+      const atMsList = taps
+        .map((t) => Number((t as { atMs?: unknown })?.atMs))
+        .filter((n) => Number.isFinite(n) && n >= 0);
+      if (schedule.length === 5 && atMsList.length > 0 && atMsList[0] >= Number(schedule[0]?.atMs || 0)) {
+        const latencies: number[] = [];
+        let valid = true;
+        for (const cue of schedule) {
+          const tap = atMsList.find((t) => t >= Number(cue.atMs || 0));
+          if (!tap) { valid = false; break; }
+          const latency = tap - Number(cue.atMs || 0);
+          if (latency < 120 || latency > 2000) { valid = false; break; }
+          latencies.push(latency);
+        }
+        if (valid && latencies.length === 5) {
+          avgMs = Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length);
+          clean = true;
+        }
+      }
+      score = clean ? avgMs : 9999;
+    }
+    const nextCfg = { ...cfg, [doneKey]: true } as ArcadeDuel["configJson"];
+    const updated = settleLocalDuelIfReady({
+      ...duel,
+      configJson: nextCfg,
+      creatorScore: isCreator ? score : duel.creatorScore,
+      challengerScore: !isCreator ? score : duel.challengerScore,
+      version: duel.version + 1,
+    });
+    saveLocalDuel(all, idx, updated);
+    return { duel: updated, score, avgMs, clean, done: true };
   }
 
   throw new Error("Unsupported duel action");
@@ -938,6 +1188,11 @@ export async function minesActionApi(source: ApiSource, payload: Record<string, 
   throw new Error("Unsupported mines action");
 }
 
+// Local demo pulse challenges (in-memory only, never synced). The schedule
+// is generated here in demo mode; in Telegram mode it comes from the
+// server and taps are scored server-side.
+const localPulseChallenges = new Map<string, { kind: "trap" | "sprint"; schedule: Array<{ cell?: number; isTrap?: boolean; atMs: number }> }>();
+
 export async function pulseActionApi(source: ApiSource, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
   if (source === "telegram") {
     return callTelegramServerless<Record<string, unknown>>("pulseAction", payload);
@@ -1009,46 +1264,106 @@ export async function pulseActionApi(source: ApiSource, payload: Record<string, 
     };
   }
 
-  if (action === "recordPulse") {
-    const avgMs = Math.floor(Number(payload.avgMs || 0));
-    const trapScore = Math.floor(Number(payload.trapScore || 0));
-    const cleanSprint = Boolean(payload.cleanSprint);
-    const safeAvg = avgMs >= 80 && avgMs <= 2000 ? avgMs : 0;
+  // Server-issued pulse challenges (local demo mirror). Demo-only, never
+  // synced: the schedule is generated here and taps are scored with the
+  // same rules the server uses (trap +5/-3 per window, sprint latencies
+  // 120–2000ms). The old recordPulse action (client-supplied avgMs /
+  // trapScore) is deleted server-side and removed here too.
+  if (action === "startPulseChallenge") {
+    const kind = payload.kind === "sprint" ? "sprint" : "trap";
+    let schedule: Array<{ cell?: number; isTrap?: boolean; atMs: number }>;
+    if (kind === "sprint") {
+      schedule = Array.from({ length: 5 }, (_, i) => ({ atMs: 800 + i * 1500 }));
+    } else {
+      schedule = Array.from({ length: 20 }, (_, i) => ({
+        cell: Math.floor(Math.random() * 9),
+        isTrap: Math.random() < 0.6,
+        atMs: i * 1200,
+      }));
+    }
+    const challengeId = `local_pls_${Date.now()}_${randomHex(4)}`;
+    localPulseChallenges.set(challengeId, { kind, schedule });
+    return { challengeId, kind, schedule };
+  }
 
-    let coinGain = safeAvg > 0 ? (cleanSprint && safeAvg <= 265 ? 55 : cleanSprint ? 25 : 10) : (trapScore >= 40 ? Math.min(50, Math.floor(trapScore / 2)) : 0);
-    let baseXp = safeAvg > 0 ? (cleanSprint && safeAvg <= 265 ? 14 : 6) : (trapScore >= 40 ? Math.min(18, Math.floor(trapScore / 8)) : 0);
+  if (action === "submitPulse") {
+    const challengeId = String(payload.challengeId || "");
+    const challenge = localPulseChallenges.get(challengeId);
+    if (!challenge) throw new Error("Pulse challenge not found.");
+    localPulseChallenges.delete(challengeId);
+    const rawTaps = Array.isArray(payload.taps) ? (payload.taps as Array<{ cell?: unknown; atMs?: unknown }>) : [];
+    const taps = rawTaps.map((t) => ({ cell: t.cell !== undefined ? Number(t.cell) : undefined, atMs: Number(t.atMs) || 0 }));
+    let avgMs = 0;
+    let cleanSprint = false;
+    let trapScore = 0;
+    if (challenge.kind === "sprint") {
+      const cues = challenge.schedule;
+      const sorted = [...taps].sort((a, b) => a.atMs - b.atMs);
+      let ok = sorted.length > 0 && sorted[0].atMs >= (cues[0]?.atMs || 0);
+      const latencies: number[] = [];
+      if (ok) {
+        for (const cue of cues) {
+          const tap = sorted.find((t) => t.atMs >= (cue.atMs || 0));
+          if (!tap) { ok = false; break; }
+          const latency = tap.atMs - (cue.atMs || 0);
+          if (latency < 120 || latency > 2000) { ok = false; break; }
+          latencies.push(latency);
+        }
+      }
+      if (ok && latencies.length === cues.length) {
+        avgMs = Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length);
+        cleanSprint = true;
+      }
+    } else {
+      let score = 0;
+      for (const entry of challenge.schedule) {
+        const hit = taps.some(
+          (t) => t.cell === entry.cell && t.atMs >= (entry.atMs || 0) + 120 && t.atMs <= (entry.atMs || 0) + 2000
+        );
+        if (hit) score += entry.isTrap ? 5 : -3;
+      }
+      trapScore = Math.max(0, Math.min(100, score));
+    }
 
+    let coinGain = 0;
+    let baseXp = 0;
+    if (challenge.kind === "sprint" && cleanSprint && avgMs > 0) {
+      coinGain = avgMs <= 265 ? 55 : 25;
+      baseXp = avgMs <= 265 ? 14 : 6;
+    } else if (challenge.kind === "trap" && trapScore >= 40) {
+      coinGain = Math.min(50, Math.floor(trapScore / 2));
+      baseXp = Math.min(18, Math.floor(trapScore / 8));
+    }
     const curStage = current.pulseStage || 1;
     let nextStage = curStage;
     let stageCleared = false;
-
-    if (curStage === 2 && trapScore >= 85) {
+    if (curStage === 2 && challenge.kind === "trap" && trapScore >= 85) {
       stageCleared = true;
       nextStage = 3;
       coinGain += PULSE_STAGES[1].coins;
       baseXp += PULSE_STAGES[1].xp;
-    } else if (curStage === 3 && cleanSprint && safeAvg > 0 && safeAvg <= 265) {
+    } else if (curStage === 3 && challenge.kind === "sprint" && cleanSprint && avgMs > 0 && avgMs <= 265) {
       stageCleared = true;
       nextStage = 4;
       coinGain += PULSE_STAGES[2].coins;
       baseXp += PULSE_STAGES[2].xp;
-    } else if (curStage === 5 && cleanSprint && safeAvg > 0 && safeAvg <= 225) {
+    } else if (curStage === 5 && challenge.kind === "sprint" && cleanSprint && avgMs > 0 && avgMs <= 225) {
       stageCleared = true;
       nextStage = 6;
       coinGain += PULSE_STAGES[4].coins;
       baseXp += PULSE_STAGES[4].xp;
     }
-
     const xpGain = withVipXp(current, baseXp);
     const next = saveLocalProfile({
       ...current,
-      bestPulseMs: cleanSprint && safeAvg > 0 ? (current.bestPulseMs > 0 ? Math.min(current.bestPulseMs, safeAvg) : safeAvg) : current.bestPulseMs,
+      bestPulseMs: cleanSprint && avgMs > 0 ? (current.bestPulseMs > 0 ? Math.min(current.bestPulseMs, avgMs) : avgMs) : current.bestPulseMs,
       coins: current.coins + coinGain,
       totalXp: current.totalXp + xpGain,
       pulseStage: nextStage,
     });
-    return { profile: next, coinGain, xpGain, stageCleared, clearedStageNumber: stageCleared ? curStage : 0 };
+    return { profile: next, coinGain, xpGain, avgMs, trapScore, cleanSprint, stageCleared, clearedStageNumber: stageCleared ? curStage : 0 };
   }
+
   throw new Error("Unsupported pulse action");
 }
 

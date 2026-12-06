@@ -4,7 +4,6 @@ import { orbitRounds, players } from '../schema.js';
 import { deriveCrashMultiplier, randomHex, sha256Hex } from '../lib/fairness.js';
 import { ORBIT_SECTORS } from '../lib/progression.js';
 import {
-  applyVipXpBonus,
   extractDisplayName,
   getOrCreatePlayer,
   grantRankUnlocksIfEligible,
@@ -12,6 +11,29 @@ import {
   publicProfile,
   telegramUserId,
 } from '../lib/profile.js';
+
+const ROUND_EXPIRY_SEC = 24 * 60 * 60;
+
+// A committed round older than 24h expires: settled with payout 0 and the
+// wager refunded once. The status transition (WHERE status='committed')
+// picks a single winner, so only the caller that flipped the row refunds.
+// Returns the (possibly expired) row, with _expired set when this call
+// performed the expiry, or null when the round is not stale.
+async function expireStaleOrbitRound(round) {
+  if (!round || round.status !== 'committed') return null;
+  if (Math.floor(Date.now() / 1000) - Number(round.createdAt || 0) <= ROUND_EXPIRY_SEC) return null;
+  const expired = await db.update(orbitRounds)
+    .set({ status: 'settled', cashedOutMultiplier: 0, payout: 0 })
+    .where(and(eq(orbitRounds.roundId, round.roundId), eq(orbitRounds.status, 'committed')))
+    .returning()
+    .run();
+  if (!expired.rows?.length) return round; // settled concurrently; caller re-reads via the settled branch
+  await db.update(players)
+    .set({ coins: sql`${players.coins} + ${round.wager}` })
+    .where(eq(players.userId, round.userId))
+    .run();
+  return { ...expired.rows[0], _expired: true };
+}
 
 export default async function (input, ctx) {
   const userId = telegramUserId(ctx);
@@ -83,18 +105,21 @@ export default async function (input, ctx) {
   if (action === 'probe') {
     const roundId = typeof input?.roundId === 'string' ? input.roundId.trim() : '';
     const currentMultiplier = Number(input?.currentMultiplier ?? 1);
-    const round = await db.select()
+    let round = await db.select()
       .from(orbitRounds)
       .where(and(eq(orbitRounds.roundId, roundId), eq(orbitRounds.userId, userId)))
       .get();
 
     if (!round) throw new EndpointError('Orbit round not found.', { code: 'NOT_FOUND' });
+    const maybeExpired = await expireStaleOrbitRound(round);
+    if (maybeExpired) round = maybeExpired;
     if (round.status === 'settled') {
       return {
         crashed: round.payout === 0,
         settled: true,
         won: round.payout > 0,
         payout: round.payout,
+        expired: Boolean(round._expired),
         crashMultiplier: round.crashMultiplier,
         serverSeed: round.serverSeed,
         serverSeedHash: round.serverSeedHash,
@@ -129,17 +154,20 @@ export default async function (input, ctx) {
 
   if (action === 'settle') {
     const roundId = typeof input?.roundId === 'string' ? input.roundId.trim() : '';
-    const round = await db.select()
+    let round = await db.select()
       .from(orbitRounds)
       .where(and(eq(orbitRounds.roundId, roundId), eq(orbitRounds.userId, userId)))
       .get();
 
     if (!round) throw new EndpointError('Orbit round not found.', { code: 'NOT_FOUND' });
+    const maybeExpired = await expireStaleOrbitRound(round);
+    if (maybeExpired) round = maybeExpired;
     if (round.status === 'settled') {
       return {
         roundId: round.roundId,
         won: round.payout > 0,
         payout: round.payout,
+        expired: Boolean(round._expired),
         crashMultiplier: round.crashMultiplier,
         cashedOutMultiplier: round.cashedOutMultiplier,
         serverSeed: round.serverSeed,
@@ -188,7 +216,7 @@ export default async function (input, ctx) {
       throw new EndpointError('Round already settled.', { code: 'ALREADY_SETTLED' });
     }
 
-    const xpGain = applyVipXpBonus(player, baseXp);
+    const xpGain = baseXp;
     const unlocked = normalizeUnlocked(player.unlockedItems);
     if (bonusUnlockedItem && !unlocked.includes(bonusUnlockedItem)) {
       unlocked.push(bonusUnlockedItem);
