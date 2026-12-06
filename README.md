@@ -1,111 +1,38 @@
-# ⚡ Clash99: Zero-Trace, Unbannable Decentralized P2P Betting Arena
+# Checkmate3D — 3D Chess & Skill Arcade
 
-> **"Don't play against a rigged house. Duel real players on the blockchain."**
+Checkmate3D is a Telegram Serverless Mini App featuring a sculpted 3D Staunton Chess Arena and three provably fair / server-verified arcade games, powered by Telegram Stars (`XTR`) cosmetics and progression. All gameplay uses free virtual Arcade Coins and XP with zero cash wagering or real-money payouts.
 
-Clash99 is an ultra-fast, censorship-immune, provably fair Web3 betting arena designed for India and global audiences. It completely eliminates house bankroll risk by operating strictly as a **Peer-to-Peer (P2P) and Pari-mutuel Escrow Protocol**, taking a **5% platform fee** on every game that auto-routes to a stealth cold wallet.
+## Games Included
 
----
+1. **Checkmate3D Chess** (`frontend/components/games/CrownChessArena.tsx` + `frontend/components/chess/ChessBoard3D.tsx`):
+   - Real Three.js WebGL 3D Staunton pieces, pooled move indicators, purple selection square border, camera presets (`3D`, `Low`, `2D`), touch orbit, and 6 unlockable/purchasable board & piece themes.
+   - Dedicated Web Worker engine (`frontend/lib/chess/chessEngine.worker.ts`) with iterative deepening alpha-beta, quiescence search, opening book, live evaluation bar, 8 progression bot stages (`S1`–`S8`), variants (Chess960, Three-Check, King of the Hill, Horde, Atomic), Puzzle Rush, Endgames, and time controls (`Untimed`, `1+0`, `3+2`, `10+0`).
+   - **1v1 Duels & Quick Match** validated server-side (`tgcloud/lib/chessRules.js` + `tgcloud/endpoints/chessAction.js`) with Elo updates and turn notifications.
+   - **Daily Tactical Puzzles** with forced multi-move lines and engine hints.
+2. **Orbit Crash 3D** (`frontend/components/games/OrbitCrash3D.tsx`):
+   - Three.js 3D spacecraft & parallax warp starfield backed by SHA-256 commit-reveal server endpoints (`tgcloud/endpoints/orbitRound.js`) and an interactive cryptographic verifier modal.
+3. **Vault Minefield 3D** (`frontend/components/games/VaultMines3D.tsx`):
+   - 5x5 tactical crystal vs. mine grid with server-committed hidden mine positions (`tgcloud/endpoints/minesGame.js`) and post-round SHA-256 verification.
+4. **Pulse Arena** (`frontend/components/games/PulseArena3D.tsx`):
+   - Server-verified Sequence Echo memory rounds (`tgcloud/endpoints/pulseAction.js`), Trap Matrix decoy reflex wave, and precision `onPointerDown` + `rAF` 5-Pulse Sprint.
 
-## 🚀 Key Architectural Breakthroughs
+## Monetization & Retention
 
-1. **Zero Bankroll Risk (Strict 100% P2P & Parimutuel Escrow):**
-   * Traditional casinos act as counterparties and risk bankruptcy if players win.
-   * In Clash99, the platform is **strictly an escrow and matching engine**.
-   * Every game is dual-sided (Over vs Under, Heads vs Tails, Team A vs Team B).
-   * **The winner is paid 100% from the losing player's stake.**
-   * The house takes a guaranteed 5% platform fee on every game.
-   * **House risk is mathematically $0.00 under all conditions.**
-2. **Untraceable Stealth Treasury:**
-   * Eliminates the risk of account freezes (e.g. Binance KYC).
-   * Smart contracts automatically sweep collected platform fees to an air-gapped cold wallet when balance thresholds are reached.
-3. **Censorship Immunity (Anti-ISP Blocking):**
-   * Packaged as a **Telegram Mini App (TMA)**: Indian ISPs (Jio, Airtel) cannot block the app without blocking Telegram entirely.
-   * Frontend deployed as static assets pinned to **IPFS / Arweave** and bound to an **ENS domain (`clash99.eth`)**.
-4. **Dual-Engine Onboarding (Demo Coins vs Real USDT):**
-   * Every user gets **1,000 Free Virtual Demo Coins** upon launch to practice and experience the adrenaline hook risk-free.
-   * A conversion trigger modal celebrates 3-win streaks and encourages players to toggle into **Real USDT Mode**.
+- **Telegram Stars (`XTR`) Shop**: Cosmetic 3D Chess boards (`Imperial Marble & Gold`, `Cyber Emerald Holo`, `Royal Rosewood`), 3D spacecraft skins (`Solar Flare`, `Void Plasma`), `Grandmaster Crown Frame`, `Streak Shield` packs, and `Engine Hint` packs.
+- **Server-Side Payment Safety**: `tgcloud/endpoints/createStarInvoice.js`, `tgcloud/handlers/pre_checkout_query.js`, and `tgcloud/lib/orders.js` + `tgcloud/handlers/message.js` verify SKUs/prices server-side and fulfill purchases idempotently by `telegram_payment_charge_id`.
+- **Growth & Daily Loops**: Daily Arcade Coin refills, UTC daily mission streaks with automatic Streak Shield protection, referral bonuses (`?startapp=ref_<userId>`), and global Chess ELO / Sequence / XP / Coins leaderboards.
 
----
+## Local Development
 
-## 🎮 Game Portfolio
+Requirements: Node.js 20.9+ and npm.
 
-| Game | Type | Settlement |
-|---|---|---|
-| **1v1 CoinFlip Arena** | Head-to-Head Duel | Salted Commit-Reveal Hashlock (5-min anti-ragequit timeout) |
-| **Crash Royale (PvP)** | 10-Player Survival | Player with the highest multiplier cash-out before crash takes the pot |
-| **Cricket & Sports Pools** | Pari-mutuel Pool | Proportional payout sharing with rain washout full refund protection |
-| **30s Crypto Sprint** | Bull vs. Bear | 30-second live BTC/ETH candle sprint |
-
----
-
-## 🛠️ Monorepo Quickstart
-
-### Prerequisites
-* Node.js v20+ / v26+
-* npm v10+
-
-### 1. Smart Contracts
 ```bash
-# Compile Solidity contracts
-npm run contracts:compile
-
-# Run complete automated test suite (7/7 passing)
-npm run contracts:test
-
-# Deploy to local network or testnet
-npm run contracts:deploy
-```
-
-### 2. Frontend & Telegram Mini App
-```bash
-# Start local development server (http://localhost:3000)
+npm install
 npm run frontend:dev
-
-# Build production static bundle (for IPFS or Vercel)
-npm run frontend:build
 ```
 
----
+Open `http://localhost:3000`. Local browser mode uses Web Crypto SHA-256 and `localStorage` so all 3D games and fairness verification work locally.
 
-## 📂 Project Directory Structure
+## Telegram Serverless Deployment
 
-```
-d:\Bet Project/
-├── contracts/                  # Solidity 0.8.24 Smart Contracts (Hardhat)
-│   ├── contracts/
-│   │   └── core/
-│   │       ├── P2P1v1Escrow.sol       # 1v1 Duels (CoinFlip, 30s Sprint)
-│   │       ├── ParimutuelPool.sol     # Cricket & Sports Match Pools
-│   │       └── StealthTreasury.sol    # Automated Fee Collector & Auto-Sweep
-│   ├── test/                          # Unit and Invariant Tests
-│   └── scripts/                       # Deployment scripts
-│
-├── frontend/                   # Next.js 15 Web3 Client & Telegram Mini App
-│   ├── app/                    # App Router (Home, Layout, Styling)
-│   ├── components/
-│   │   ├── Navbar.tsx          # Dual-Mode Switcher & Wallet Connect
-│   │   ├── LiveFeed.tsx        # Real-time scrolling payout ticker
-│   │   ├── ConversionModal.tsx # 3-win streak psychological upsell modal
-│   │   └── games/
-│   │       ├── CoinFlipArena.tsx # 3D CSS Coin Flip 1v1 Arena
-│   │       ├── CrashRoyale.tsx   # 60fps Canvas Survival Rocket
-│   │       └── CricketPool.tsx   # Live Cricket & IPL Betting Pools
-│   ├── lib/
-│   │   ├── store.ts            # Global Dual-Mode & Streak State
-│   │   ├── sound.ts            # Web Audio API Synthesizer (No MP3s needed)
-│   │   └── wagmi.ts            # RainbowKit + Multi-Chain Config
-│   └── public/
-│       └── manifest.json       # Telegram Mini App & PWA Manifest
-│
-└── infrastructure/
-    └── telegram-bot/           # Telegram Bot Gateway & Rain Bot Router
-```
-
----
-
-## 🔒 Security Invariants & Guarantees
-* **Solvency:** `contract.balance >= sum(activePots)`. The protocol can never become undercollateralized.
-* **Checks-Effects-Interactions (CEI):** All state updates happen strictly before transfers to eliminate reentrancy.
-* **Commit-Reveal Hashlock:** `keccak256(secretSeed, salt)`. Neither player nor miner can manipulate or predict outcomes.
-* **Anti-Ragequit Protection:** If a player refuses to reveal their seed, the challenger takes the entire pot after a 5-minute timeout.
-* **Zero PII Stored:** No database, no tracking pixels, no IP logs.
+See [Telegram Serverless setup](docs/TELEGRAM_SERVERLESS_SETUP.md) for BotFather setup, login, static+backend deploy (`tgcloud push`), database migration (`tgcloud migrate`), and Stars testing checklist.

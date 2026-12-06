@@ -1,280 +1,176 @@
 "use client";
 
+const MUTE_KEY = "clash99_muted_v1";
+
 class SoundManager {
   private ctx: AudioContext | null = null;
-  public isMuted: boolean = false;
+  public isMuted = false;
+
+  constructor() {
+    if (typeof window !== "undefined") {
+      try {
+        this.isMuted = window.localStorage.getItem(MUTE_KEY) === "1";
+      } catch {
+        this.isMuted = false;
+      }
+    }
+  }
 
   public toggleMute(): boolean {
     this.isMuted = !this.isMuted;
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem(MUTE_KEY, this.isMuted ? "1" : "0");
+      } catch {
+        // Ignore storage errors
+      }
+    }
     return this.isMuted;
   }
 
-  private initCtx() {
-    if (this.isMuted) return;
-    if (!this.ctx && typeof window !== "undefined") {
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+  private getCtx(): AudioContext | null {
+    if (this.isMuted || typeof window === "undefined") return null;
+    if (!this.ctx) {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (AudioCtx) {
         this.ctx = new AudioCtx();
       }
     }
+    if (this.ctx && this.ctx.state === "suspended") {
+      void this.ctx.resume().catch(() => undefined);
+    }
+    return this.ctx;
   }
 
-  // Trigger native haptics on mobile / Telegram Mini App
-  public hapticSuccess() {
-    if (typeof window !== "undefined") {
-      const tg = (window as any).Telegram?.WebApp;
-      if (tg?.HapticFeedback) {
-        tg.HapticFeedback.notificationOccurred("success");
-      } else if (navigator.vibrate) {
-        navigator.vibrate([40, 60, 80]);
+  public haptic(kind: "light" | "medium" | "heavy" | "success" | "error" | "warning" = "light") {
+    if (typeof window === "undefined") return;
+    const tg = (window as unknown as { Telegram?: { WebApp?: { HapticFeedback?: { impactOccurred?: (s: string) => void; notificationOccurred?: (s: string) => void } } } }).Telegram?.WebApp;
+    const hf = tg?.HapticFeedback;
+    if (hf) {
+      if (kind === "success" || kind === "error" || kind === "warning") {
+        hf.notificationOccurred?.(kind);
+      } else {
+        hf.impactOccurred?.(kind);
       }
+      return;
+    }
+    if (navigator.vibrate) {
+      navigator.vibrate(kind === "error" ? [35, 35, 45] : kind === "success" ? [25, 40, 60] : 18);
     }
   }
 
-  public hapticImpact() {
-    if (typeof window !== "undefined") {
-      const tg = (window as any).Telegram?.WebApp;
-      if (tg?.HapticFeedback) {
-        tg.HapticFeedback.impactOccurred("medium");
-      } else if (navigator.vibrate) {
-        navigator.vibrate(50);
-      }
-    }
-  }
-
-  // Cash Register Win Chime
-  public playWin() {
+  private tone(freq: number, endFreq: number, duration: number, type: OscillatorType, volume: number, delay = 0) {
     try {
-      this.initCtx();
-      if (!this.ctx) return;
-
-      this.hapticSuccess();
-
-      const now = this.ctx.currentTime;
-      const osc = this.ctx.createOscillator();
-      const gain = this.ctx.createGain();
-
-      osc.type = "sine";
-      osc.frequency.setValueAtTime(523.25, now); // C5
-      osc.frequency.exponentialRampToValueAtTime(1046.5, now + 0.15); // C6
-
-      gain.gain.setValueAtTime(0.2, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
-
+      const ctx = this.getCtx();
+      if (!ctx) return;
+      const now = ctx.currentTime + delay;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, now);
+      if (endFreq !== freq) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), now + duration);
+      }
+      gain.gain.setValueAtTime(volume, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
       osc.connect(gain);
-      gain.connect(this.ctx.destination);
-
+      gain.connect(ctx.destination);
       osc.start(now);
-      osc.stop(now + 0.4);
+      osc.stop(now + duration + 0.02);
     } catch {
-      // Audio autoplay policy fallback
+      // Audio autoplay safeguard
     }
   }
 
-  // Coin Flip Metallic Flip
-  public playFlip() {
-    try {
-      this.initCtx();
-      if (!this.ctx) return;
-
-      this.hapticImpact();
-
-      const now = this.ctx.currentTime;
-      const osc = this.ctx.createOscillator();
-      const gain = this.ctx.createGain();
-
-      osc.type = "triangle";
-      osc.frequency.setValueAtTime(800, now);
-      osc.frequency.exponentialRampToValueAtTime(1400, now + 0.08);
-
-      gain.gain.setValueAtTime(0.15, now);
-      gain.gain.exponentialRampToValueAtTime(0.01, now + 0.1);
-
-      osc.connect(gain);
-      gain.connect(this.ctx.destination);
-
-      osc.start(now);
-      osc.stop(now + 0.1);
-    } catch {}
+  public playChessMove() {
+    this.haptic("light");
+    this.tone(290, 120, 0.06, "triangle", 0.14);
+    this.tone(620, 260, 0.035, "sine", 0.07);
   }
 
-  // Countdown Tick (Urgent tension)
-  public playTick() {
-    try {
-      this.initCtx();
-      if (!this.ctx) return;
-      const now = this.ctx.currentTime;
-      const osc = this.ctx.createOscillator();
-      const gain = this.ctx.createGain();
-      osc.type = "sine";
-      osc.frequency.setValueAtTime(880, now);
-      gain.gain.setValueAtTime(0.08, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
-      osc.connect(gain);
-      gain.connect(this.ctx.destination);
-      osc.start(now);
-      osc.stop(now + 0.05);
-    } catch {}
+  public playChessCapture() {
+    this.haptic("medium");
+    this.tone(420, 90, 0.1, "sawtooth", 0.12);
+    this.tone(180, 65, 0.12, "triangle", 0.18);
   }
 
-  // Scale Lock / Block Alert
-  public playLock() {
-    try {
-      this.initCtx();
-      if (!this.ctx) return;
-      const now = this.ctx.currentTime;
-      const osc = this.ctx.createOscillator();
-      const gain = this.ctx.createGain();
-      osc.type = "sawtooth";
-      osc.frequency.setValueAtTime(300, now);
-      osc.frequency.exponentialRampToValueAtTime(180, now + 0.12);
-      gain.gain.setValueAtTime(0.12, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
-      osc.connect(gain);
-      gain.connect(this.ctx.destination);
-      osc.start(now);
-      osc.stop(now + 0.12);
-    } catch {}
+  public playChessCastle() {
+    this.haptic("medium");
+    this.tone(280, 130, 0.055, "triangle", 0.13, 0);
+    this.tone(330, 150, 0.055, "triangle", 0.14, 0.09);
   }
 
-  // VIP Pass Fanfare
-  public playVIP() {
-    try {
-      this.initCtx();
-      if (!this.ctx) return;
-      this.hapticSuccess();
-      const now = this.ctx.currentTime;
-      [440, 554.37, 659.25, 880].forEach((freq, idx) => {
-        const osc = this.ctx!.createOscillator();
-        const gain = this.ctx!.createGain();
-        osc.type = "sine";
-        osc.frequency.setValueAtTime(freq, now + idx * 0.08);
-        gain.gain.setValueAtTime(0.15, now + idx * 0.08);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.08 + 0.2);
-        osc.connect(gain);
-        gain.connect(this.ctx!.destination);
-        osc.start(now + idx * 0.08);
-        osc.stop(now + idx * 0.08 + 0.25);
-      });
-    } catch {}
+  public playChessCheck() {
+    this.haptic("warning");
+    this.tone(740, 988, 0.16, "sine", 0.15);
+    this.tone(554, 740, 0.18, "triangle", 0.08, 0.04);
   }
 
-  // Rocket Supersonic Afterburner Thruster Launch Sound
+  public playChessPromote() {
+    this.haptic("success");
+    [523.25, 659.25, 783.99, 1046.5].forEach((f, idx) => {
+      this.tone(f, f * 1.01, 0.18, "sine", 0.12, idx * 0.055);
+    });
+  }
+
+  public playWin() {
+    this.haptic("success");
+    [523.25, 659.25, 783.99, 1046.5].forEach((f, idx) => {
+      this.tone(f, f, 0.22, "triangle", 0.14, idx * 0.07);
+    });
+  }
+
+  public playLoss() {
+    this.haptic("error");
+    this.tone(260, 130, 0.26, "sawtooth", 0.11);
+    this.tone(180, 85, 0.3, "sine", 0.13, 0.1);
+  }
+
+  public playPulseCue() {
+    this.haptic("light");
+    this.tone(880, 1046.5, 0.08, "sine", 0.12);
+  }
+
+  public playPulseHit() {
+    this.haptic("success");
+    this.tone(659.25, 987.77, 0.11, "triangle", 0.14);
+  }
+
+  public playPulseTrap() {
+    this.haptic("error");
+    this.tone(190, 95, 0.2, "sawtooth", 0.15);
+  }
+
+  public playPulseTone(padIndex: number) {
+    this.haptic("light");
+    const notes = [523.25, 659.25, 783.99, 987.77];
+    const f = notes[padIndex % notes.length];
+    this.tone(f, f, 0.16, "sine", 0.16);
+  }
+
+  public playGemReveal(streak: number) {
+    this.haptic("light");
+    const base = 480 * Math.pow(1.075, Math.min(streak, 18));
+    this.tone(base, base * 1.25, 0.13, "sine", 0.14);
+    this.tone(base * 1.5, base * 1.5, 0.1, "triangle", 0.06, 0.04);
+  }
+
+  public playMineBlast() {
+    this.haptic("heavy");
+    this.tone(160, 32, 0.42, "sawtooth", 0.22);
+    this.tone(95, 28, 0.48, "sine", 0.2, 0.03);
+  }
+
   public playRocketLaunch() {
-    try {
-      this.initCtx();
-      if (!this.ctx) return;
-      this.hapticImpact();
-      const now = this.ctx.currentTime;
-      const osc = this.ctx.createOscillator();
-      const gain = this.ctx.createGain();
-
-      osc.type = "sawtooth";
-      osc.frequency.setValueAtTime(80, now);
-      osc.frequency.exponentialRampToValueAtTime(320, now + 0.6);
-
-      gain.gain.setValueAtTime(0.12, now);
-      gain.gain.exponentialRampToValueAtTime(0.01, now + 0.8);
-
-      osc.connect(gain);
-      gain.connect(this.ctx.destination);
-
-      osc.start(now);
-      osc.stop(now + 0.85);
-    } catch {}
+    this.haptic("medium");
+    this.tone(90, 340, 0.55, "sawtooth", 0.11);
   }
 
-  // Terminal Crash Shockwave Explosion Sound
-  public playExplosion() {
-    try {
-      this.initCtx();
-      if (!this.ctx) return;
-      this.hapticImpact();
-      const now = this.ctx.currentTime;
-
-      // Dual Sub-Bass Impact + Crackle
-      const osc = this.ctx.createOscillator();
-      const gain = this.ctx.createGain();
-
-      osc.type = "sawtooth";
-      osc.frequency.setValueAtTime(160, now);
-      osc.frequency.exponentialRampToValueAtTime(35, now + 0.35);
-
-      gain.gain.setValueAtTime(0.22, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
-
-      osc.connect(gain);
-      gain.connect(this.ctx.destination);
-
-      osc.start(now);
-      osc.stop(now + 0.45);
-    } catch {}
-  }
-
-  // Cricket Willow Bat Crack (Wood + Leather impact)
-  public playCricketShot(isBoundary: boolean = false) {
-    try {
-      this.initCtx();
-      if (!this.ctx) return;
-      this.hapticImpact();
-      const now = this.ctx.currentTime;
-
-      // Willow bat crack - sharp high frequency burst
-      const osc = this.ctx.createOscillator();
-      const gain = this.ctx.createGain();
-
-      osc.type = "triangle";
-      osc.frequency.setValueAtTime(1400, now);
-      osc.frequency.exponentialRampToValueAtTime(320, now + 0.09);
-
-      gain.gain.setValueAtTime(isBoundary ? 0.28 : 0.18, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + (isBoundary ? 0.18 : 0.09));
-
-      osc.connect(gain);
-      gain.connect(this.ctx.destination);
-
-      osc.start(now);
-      osc.stop(now + (isBoundary ? 0.2 : 0.1));
-
-      // Extra sub-bass thud for boundaries/sixes
-      if (isBoundary) {
-        const bassOsc = this.ctx.createOscillator();
-        const bassGain = this.ctx.createGain();
-        bassOsc.type = "sine";
-        bassOsc.frequency.setValueAtTime(110, now);
-        bassOsc.frequency.exponentialRampToValueAtTime(50, now + 0.25);
-        bassGain.gain.setValueAtTime(0.2, now);
-        bassGain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
-        bassOsc.connect(bassGain);
-        bassGain.connect(this.ctx.destination);
-        bassOsc.start(now);
-        bassOsc.stop(now + 0.3);
-      }
-    } catch {}
-  }
-
-  // Cricket Wicket / Timber Crash (Stump Cartwheel)
-  public playWicket() {
-    try {
-      this.initCtx();
-      if (!this.ctx) return;
-      this.hapticImpact();
-      const now = this.ctx.currentTime;
-
-      // Stumps shattered
-      const osc = this.ctx.createOscillator();
-      const gain = this.ctx.createGain();
-      osc.type = "sawtooth";
-      osc.frequency.setValueAtTime(750, now);
-      osc.frequency.exponentialRampToValueAtTime(120, now + 0.25);
-      gain.gain.setValueAtTime(0.25, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
-
-      osc.connect(gain);
-      gain.connect(this.ctx.destination);
-      osc.start(now);
-      osc.stop(now + 0.35);
-    } catch {}
+  public playStarPurchase() {
+    this.haptic("success");
+    [587.33, 739.99, 880, 1174.66].forEach((f, idx) => {
+      this.tone(f, f * 1.02, 0.22, "sine", 0.14, idx * 0.065);
+    });
   }
 }
 

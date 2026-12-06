@@ -9,22 +9,22 @@ module.exports = {
     extend: {
       colors: {
         clash: {
-          dark: "#0B0E14",
-          card: "#151A24",
-          border: "#222A38",
-          subtle: "#1B2230",
+          dark: "#080808",
+          card: "#111111",
+          border: "#252525",
+          subtle: "#191919",
           green: "#00E701",
           greenHover: "#00C801",
           saffron: "#FF5722",
           saffronHover: "#E64A19",
           gold: "#FFD700",
           text: "#FFFFFF",
-          muted: "#8E9BAE",
+          muted: "#A3A3A3",
         },
       },
       fontFamily: {
-        sans: ["Inter", "system-ui", "sans-serif"],
-        mono: ["JetBrains Mono", "monospace"],
+        sans: ["system-ui", "sans-serif"],
+        mono: ["monospace"],
       },
       animation: {
         "pulse-fast": "pulse 1s cubic-bezier(0.4, 0, 0.6, 1) infinite",

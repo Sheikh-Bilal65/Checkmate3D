@@ -1,26 +1,30 @@
 {
-  "name": "clash99-platform",
+  "name": "checkmate3d-platform",
   "version": "1.0.0",
   "private": true,
-  "description": "Clash99: Zero-Trace, Censorship-Immune Decentralized P2P Betting Arena",
+  "description": "Checkmate3D: 3D Staunton Chess & Skill Arcade Mini App for Telegram Serverless",
   "workspaces": [
-    "contracts",
     "frontend"
   ],
   "scripts": {
-    "contracts:compile": "npm run compile --workspace=contracts",
-    "contracts:test": "npm run test --workspace=contracts",
     "frontend:dev": "npm run dev --workspace=frontend",
-    "frontend:build": "npm run build --workspace=frontend"
+    "frontend:build": "npm run build --workspace=frontend",
+    "frontend:lint": "npm run lint --workspace=frontend",
+    "telegram:login": "tgcloud login",
+    "telegram:deploy": "npm run frontend:build && tgcloud push",
+    "telegram:migrate": "tgcloud migrate",
+    "telegram:status": "tgcloud status"
   },
   "keywords": [
-    "p2p-betting",
-    "web3",
-    "telegram-mini-app",
-    "provably-fair",
-    "solidity",
-    "nextjs"
+    "chess",
+    "3d-chess",
+    "threejs",
+    "nextjs",
+    "telegram-mini-app"
   ],
-  "author": "Clash99 Team",
-  "license": "MIT"
+  "author": "Checkmate3D Team",
+  "license": "MIT",
+  "devDependencies": {
+    "@tgcloud/cli": "^0.2.0"
+  }
 }

@@ -1,0 +1,1616 @@
+"use client";
+
+import dynamic from "next/dynamic";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { Color, PieceSymbol, Square } from "chess.js";
+import confetti from "canvas-confetti";
+import {
+  BookOpen,
+  Bot,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Clock3,
+  Copy,
+  Crown,
+  Eye,
+  Flame,
+  FlipHorizontal2,
+  GraduationCap,
+  Heart,
+  Lightbulb,
+  Lock,
+  Puzzle,
+  RotateCcw,
+  Share2,
+  Sparkles,
+  Swords,
+  Timer,
+  Trophy,
+  Undo2,
+  Users,
+  Zap,
+} from "lucide-react";
+import type { CameraPreset, ChessThemeId } from "@/components/chess/ChessBoard3D";
+import {
+  classifyMoveDelta,
+  type AiTier,
+  type EngineAnalysis,
+  type MoveQuality,
+} from "@/lib/chess/engine";
+import { detectOpening } from "@/lib/chess/openings";
+import { CHESS_PUZZLES, ENDGAME_DRILLS, getDailyPuzzle, type ChessPuzzle, type EndgameDrill } from "@/lib/chess/puzzles";
+import {
+  applyVariantMove,
+  computeCapturedDiff,
+  findKingRC,
+  generateLegalVariantMoves,
+  INITIAL_STANDARD_FEN,
+  initialFenForVariant,
+  isInCheckVariant,
+  parseBoardFromFen,
+  VARIANT_INFO,
+} from "@/lib/chess/variants";
+import { chessActionApi, type ApiSource } from "@/lib/api";
+import { BOT_ROSTER, LEVEL_THRESHOLDS, type BotPersonality } from "@/lib/progression";
+import { sounds } from "@/lib/sound";
+import {
+  buildShareLink,
+  getTelegramWebApp,
+  type ChessVariant,
+  type PlayerProfile,
+  type PvpMatch,
+} from "@/lib/telegram";
+
+const ChessBoard3D = dynamic(
+  () => import("@/components/chess/ChessBoard3D").then((m) => m.ChessBoard3D),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="chess-3d-loading" role="status">
+        Loading 3D Staunton Arena…
+      </div>
+    ),
+  }
+);
+
+type ChessMode = "play" | "variants" | "puzzles" | "endgames" | "pvp";
+type TimePreset = "untimed" | "1+0" | "1+1" | "2+1" | "3+0" | "3+2" | "5+0" | "10+0" | "15+10";
+type PuzzleSubMode = "tactics" | "rush";
+
+interface MoveLogEntry {
+  san: string;
+  uci: string;
+  fenAfter: string;
+  whiteChecks: number;
+  blackChecks: number;
+  cpBefore?: number;
+  cpAfter?: number;
+  quality?: MoveQuality;
+}
+
+const TIME_PRESETS: Record<TimePreset, { label: string; ms: number; incMs: number; pvpKey: "untimed" | "bullet" | "blitz" | "rapid" }> = {
+  "3+2": { label: "3+2 Blitz", ms: 180_000, incMs: 2_000, pvpKey: "blitz" },
+  "1+0": { label: "1+0 Bullet", ms: 60_000, incMs: 0, pvpKey: "bullet" },
+  "1+1": { label: "1+1 Bullet", ms: 60_000, incMs: 1_000, pvpKey: "bullet" },
+  "2+1": { label: "2+1 Bullet", ms: 120_000, incMs: 1_000, pvpKey: "bullet" },
+  "3+0": { label: "3+0 Blitz", ms: 180_000, incMs: 0, pvpKey: "blitz" },
+  "5+0": { label: "5+0 Blitz", ms: 300_000, incMs: 0, pvpKey: "blitz" },
+  "10+0": { label: "10+0 Rapid", ms: 600_000, incMs: 0, pvpKey: "rapid" },
+  "15+10": { label: "15+10 Rapid", ms: 900_000, incMs: 10_000, pvpKey: "rapid" },
+  untimed: { label: "Untimed", ms: 0, incMs: 0, pvpKey: "untimed" },
+};
+
+function formatClock(ms: number): string {
+  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function formatEvalLabel(cp: number, mateIn?: number): string {
+  if (mateIn !== undefined) return `${mateIn > 0 ? "+" : "-"}M${Math.abs(mateIn)}`;
+  const pawns = cp / 100;
+  return `${pawns >= 0 ? "+" : ""}${pawns.toFixed(1)}`;
+}
+
+function evalToWhitePercent(cp: number, mateIn?: number): number {
+  if (mateIn !== undefined) return mateIn > 0 ? 96 : 4;
+  const clamped = Math.max(-900, Math.min(900, cp));
+  return 50 + (clamped / 900) * 44;
+}
+
+interface CrownChessArenaProps {
+  source: ApiSource;
+  profile: PlayerProfile;
+  botUsername: string;
+  initialMatchId?: string;
+  isActive: boolean;
+  onProfileUpdate: (profile: PlayerProfile) => void;
+  onOpenShop: (tab?: string) => void;
+  onNotify: (msg: string) => void;
+}
+
+export function CrownChessArena({
+  source,
+  profile,
+  botUsername,
+  initialMatchId,
+  isActive,
+  onProfileUpdate,
+  onOpenShop,
+  onNotify,
+}: CrownChessArenaProps) {
+  const [mode, setMode] = useState<ChessMode>(initialMatchId ? "pvp" : "play");
+  const [cameraPreset, setCameraPreset] = useState<CameraPreset>("3d");
+  const [flipped, setFlipped] = useState(false);
+
+  // Play / Variants / Endgames core board state
+  const [selectedBot, setSelectedBot] = useState<BotPersonality>(BOT_ROSTER[0]); // S1 Pawn Scout default
+  const [localPassAndPlay, setLocalPassAndPlay] = useState(false);
+  const [variant, setVariant] = useState<ChessVariant>("standard");
+  const [playerColor, setPlayerColor] = useState<Color>("w");
+  const [timePreset, setTimePreset] = useState<TimePreset>("3+2");
+  const [initialBoardFen, setInitialBoardFen] = useState(INITIAL_STANDARD_FEN);
+  const [fen, setFen] = useState(INITIAL_STANDARD_FEN);
+  const [checks, setChecks] = useState({ whiteChecks: 0, blackChecks: 0 });
+  const [moveLog, setMoveLog] = useState<MoveLogEntry[]>([]);
+  const [whiteMs, setWhiteMs] = useState(TIME_PRESETS["3+2"].ms);
+  const [blackMs, setBlackMs] = useState(TIME_PRESETS["3+2"].ms);
+  const [gameResult, setGameResult] = useState<{ winner: "w" | "b" | "draw"; reason: string } | null>(null);
+  const [thinking, setThinking] = useState(false);
+  const [evalState, setEvalState] = useState<{ cp: number; mateIn?: number }>({ cp: 10 });
+  const [reviewIdx, setReviewIdx] = useState<number | null>(null);
+  const [aiRewardBanner, setAiRewardBanner] = useState("");
+  const [coachAlert, setCoachAlert] = useState("");
+  const recordedGameRef = useRef(false);
+
+  // Endgame drill selection
+  const [selectedEndgame, setSelectedEndgame] = useState<EndgameDrill>(ENDGAME_DRILLS[0]);
+
+  // Selection & Hints
+  const [selected, setSelected] = useState<Square | null>(null);
+  const [legalTargets, setLegalTargets] = useState<Square[]>([]);
+  const [hintMove, setHintMove] = useState<{ from: Square; to: Square } | null>(null);
+  const [pendingPromo, setPendingPromo] = useState<{ from: Square; to: Square } | null>(null);
+  const promoDialogRef = useRef<HTMLDialogElement | null>(null);
+
+  // PvP State
+  const [pvpMatches, setPvpMatches] = useState<PvpMatch[]>([]);
+  const [openLobby, setOpenLobby] = useState<PvpMatch[]>([]);
+  const [activePvp, setActivePvp] = useState<PvpMatch | null>(null);
+  const [pvpInviteLink, setPvpInviteLink] = useState("");
+  const [pvpBusy, setPvpBusy] = useState(false);
+  const [pvpTimeControl, setPvpTimeControl] = useState<"untimed" | "bullet" | "blitz" | "rapid">("blitz");
+  const [pvpVariant, setPvpVariant] = useState<ChessVariant>("standard");
+
+  // Puzzles & Puzzle Rush State
+  const dailyPuzzle = useMemo(() => getDailyPuzzle(), []);
+  const [puzzleSubMode, setPuzzleSubMode] = useState<PuzzleSubMode>("tactics");
+  const [puzzleIdx, setPuzzleIdx] = useState(() => Math.max(0, CHESS_PUZZLES.findIndex((p) => p.id === dailyPuzzle.id)));
+  const currentPuzzle: ChessPuzzle = CHESS_PUZZLES[Math.max(0, puzzleIdx)] || dailyPuzzle;
+  const [puzzleFen, setPuzzleFen] = useState(currentPuzzle.fen);
+  const [puzzleStep, setPuzzleStep] = useState(0);
+  const [puzzleStatus, setPuzzleStatus] = useState<"solving" | "solved" | "wrong">("solving");
+  const [puzzleStreak, setPuzzleStreak] = useState(0);
+  const [puzzleShowHintText, setPuzzleShowHintText] = useState(false);
+
+  // Puzzle Rush (3m Blitz, 3 Strikes)
+  const [rushActive, setRushActive] = useState(false);
+  const [rushSecLeft, setRushSecLeft] = useState(180);
+  const [rushScore, setRushScore] = useState(0);
+  const [rushStrikes, setRushStrikes] = useState(0);
+
+  const workerRef = useRef<Worker | null>(null);
+  const pendingWorkerIdRef = useRef(0);
+  const workerCallbacksRef = useRef(new Map<number, (res: EngineAnalysis | null) => void>());
+
+  useEffect(() => {
+    try {
+      const worker = new Worker(new URL("../../lib/chess/chessEngine.worker.ts", import.meta.url));
+      worker.onmessage = (e: MessageEvent<{ id: number; result: EngineAnalysis | null }>) => {
+        const cb = workerCallbacksRef.current.get(e.data.id);
+        if (cb) {
+          workerCallbacksRef.current.delete(e.data.id);
+          cb(e.data.result);
+        }
+      };
+      workerRef.current = worker;
+      return () => {
+        worker.terminate();
+        workerRef.current = null;
+      };
+    } catch {
+      return undefined;
+    }
+  }, []);
+
+  const runEngine = useCallback(
+    (
+      targetFen: string,
+      targetTier: AiTier,
+      targetVariant: ChessVariant = "standard",
+      targetChecks = { whiteChecks: 0, blackChecks: 0 }
+    ): Promise<EngineAnalysis | null> => {
+      const worker = workerRef.current;
+      if (!worker) {
+        return import("@/lib/chess/engine").then((m) => m.analyzePosition(targetFen, targetTier, targetVariant, targetChecks));
+      }
+      return new Promise((resolve) => {
+        const id = ++pendingWorkerIdRef.current;
+        workerCallbacksRef.current.set(id, resolve);
+        worker.postMessage({ id, fen: targetFen, tier: targetTier, variant: targetVariant, checks: targetChecks });
+      });
+    },
+    []
+  );
+
+  // Open promotion dialog safely
+  useEffect(() => {
+    const dlg = promoDialogRef.current;
+    if (!dlg) return;
+    if (pendingPromo && !dlg.open) dlg.showModal();
+    else if (!pendingPromo && dlg.open) dlg.close();
+  }, [pendingPromo]);
+
+  // Puzzle Rush countdown timer
+  useEffect(() => {
+    if (!isActive || mode !== "puzzles" || puzzleSubMode !== "rush" || !rushActive) return;
+    const t = window.setInterval(() => {
+      if (document.hidden) return;
+      setRushSecLeft((prev) => {
+        if (prev <= 1) {
+          setRushActive(false);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(t);
+  }, [isActive, mode, puzzleSubMode, rushActive]);
+
+  // Finish Puzzle Rush when timer hits 0 or 3 strikes reached
+  const rushSubmittedRef = useRef(false);
+  useEffect(() => {
+    if (puzzleSubMode !== "rush" || rushActive || rushSubmittedRef.current) return;
+    if (rushSecLeft === 0 || rushStrikes >= 3) {
+      rushSubmittedRef.current = true;
+      chessActionApi(source, { action: "recordPuzzleRush", score: rushScore })
+        .then((res) => {
+          if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
+          sounds.playWin();
+          onNotify(`Puzzle Rush ended! Score ${rushScore} • +${res.xpGain} XP • +${res.coinGain} Coins`);
+        })
+        .catch(() => undefined);
+    }
+  }, [puzzleSubMode, rushActive, rushSecLeft, rushStrikes, rushScore, source, onProfileUpdate, onNotify]);
+
+  // PvP deep-link & polling
+  useEffect(() => {
+    if (!initialMatchId) return;
+    setMode("pvp");
+    chessActionApi(source, { action: "join", matchId: initialMatchId })
+      .then((res) => {
+        if (res.match) {
+          const m = res.match as PvpMatch;
+          setActivePvp(m);
+          setFlipped(m.blackId === profile.userId);
+        }
+      })
+      .catch((err) => onNotify(err instanceof Error ? err.message : "Could not open duel."));
+  }, [initialMatchId, source, profile.userId, onNotify]);
+
+  const refreshPvpList = useCallback(() => {
+    chessActionApi(source, { action: "list" })
+      .then((res) => {
+        if (Array.isArray(res.matches)) setPvpMatches(res.matches as PvpMatch[]);
+        if (Array.isArray(res.lobby)) setOpenLobby(res.lobby as PvpMatch[]);
+      })
+      .catch(() => undefined);
+  }, [source]);
+
+  useEffect(() => {
+    if (!isActive || mode !== "pvp") return;
+    refreshPvpList();
+
+    const syncMatchOrList = () => {
+      if (activePvp && activePvp.status !== "finished" && activePvp.status !== "aborted") {
+        chessActionApi(source, { action: "get", matchId: activePvp.matchId })
+          .then((res) => {
+            if (res.match) setActivePvp(res.match as PvpMatch);
+          })
+          .catch(() => undefined);
+      } else {
+        refreshPvpList();
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      if (!document.hidden) syncMatchOrList();
+    }, 3500);
+
+    let bc: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== "undefined") {
+      try {
+        bc = new BroadcastChannel("clash99_online_sync");
+        bc.onmessage = () => syncMatchOrList();
+      } catch {
+        bc = null;
+      }
+    }
+
+    return () => {
+      window.clearInterval(timer);
+      bc?.close();
+    };
+  }, [isActive, mode, activePvp, source, refreshPvpList]);
+
+  const effectiveVariant: ChessVariant = useMemo(() => {
+    if (mode === "variants") return variant;
+    if (mode === "pvp" && activePvp?.variant) return activePvp.variant;
+    return "standard";
+  }, [mode, variant, activePvp]);
+
+  const activeFen = useMemo(() => {
+    if (mode === "puzzles") return puzzleFen;
+    if (mode === "pvp" && activePvp) return activePvp.fen;
+    if ((mode === "play" || mode === "variants" || mode === "endgames") && reviewIdx !== null && moveLog[reviewIdx]) {
+      return moveLog[reviewIdx].fenAfter;
+    }
+    return fen;
+  }, [mode, puzzleFen, activePvp, fen, reviewIdx, moveLog]);
+
+  const activeTurn = useMemo(() => parseBoardFromFen(activeFen).turn, [activeFen]);
+  const isLocalArenaMode = mode === "play" || mode === "variants" || mode === "endgames";
+
+  const capturedData = useMemo(() => {
+    const startFen = mode === "pvp" && activePvp ? activePvp.initialFen || INITIAL_STANDARD_FEN : mode === "puzzles" ? currentPuzzle.fen : initialBoardFen;
+    return computeCapturedDiff(activeFen, startFen);
+  }, [activeFen, mode, activePvp, currentPuzzle.fen, initialBoardFen]);
+
+  const capturedPiecesProp = useMemo(
+    () => ({ white: capturedData.capturedWhite, black: capturedData.capturedBlack }),
+    [capturedData.capturedWhite, capturedData.capturedBlack]
+  );
+
+  const openingMatch = useMemo(() => {
+    if (effectiveVariant !== "standard" || mode !== "play") return null;
+    return detectOpening(moveLog.map((m) => m.san));
+  }, [effectiveVariant, mode, moveLog]);
+
+  // Clocks for Play / Variants
+  useEffect(() => {
+    if (!isActive || (mode !== "play" && mode !== "variants") || timePreset === "untimed" || gameResult || moveLog.length === 0) {
+      return;
+    }
+    const curTurn = parseBoardFromFen(fen).turn;
+    const interval = window.setInterval(() => {
+      if (document.hidden) return;
+      if (curTurn === "w") {
+        setWhiteMs((prev) => {
+          if (prev <= 200) {
+            setGameResult({ winner: "b", reason: "timeout" });
+            return 0;
+          }
+          return prev - 200;
+        });
+      } else {
+        setBlackMs((prev) => {
+          if (prev <= 200) {
+            setGameResult({ winner: "w", reason: "timeout" });
+            return 0;
+          }
+          return prev - 200;
+        });
+      }
+    }, 200);
+    return () => window.clearInterval(interval);
+  }, [isActive, mode, timePreset, gameResult, fen, moveLog.length]);
+
+  // Record finished AI / Variant / Endgame completion reward
+  useEffect(() => {
+    if (!isLocalArenaMode || !gameResult || recordedGameRef.current || localPassAndPlay) return;
+    recordedGameRef.current = true;
+
+    const outcome: "win" | "draw" | "loss" =
+      gameResult.winner === "draw" ? "draw" : gameResult.winner === playerColor ? "win" : "loss";
+
+    if (outcome === "win") {
+      sounds.playWin();
+      void confetti({ particleCount: 75, spread: 70, origin: { y: 0.65 }, colors: ["#a4eb67", "#f0c44d", "#ffffff"] });
+    } else if (outcome === "loss") {
+      sounds.playLoss();
+    }
+
+    chessActionApi(source, {
+      action: "recordAiResult",
+      outcome,
+      moveCount: moveLog.length,
+      botId: mode === "play" ? selectedBot.id : mode === "endgames" ? selectedEndgame.id : `var_${variant}`,
+      variant: effectiveVariant,
+    })
+      .then((res) => {
+        if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
+        if (Number(res.coinGain) > 0 || Number(res.xpGain) > 0) {
+          const chestNote = res.firstClearBot ? " · First Clear Chest!" : "";
+          setAiRewardBanner(`+${res.xpGain} XP • +${res.coinGain} Coins${chestNote}`);
+        } else if (res.antiFarmNote) {
+          setAiRewardBanner(String(res.antiFarmNote));
+        }
+      })
+      .catch(() => undefined);
+  }, [isLocalArenaMode, gameResult, localPassAndPlay, playerColor, source, mode, selectedBot.id, selectedEndgame.id, variant, effectiveVariant, moveLog.length, onProfileUpdate]);
+
+  const playSoundFromResult = (san: string, captured: boolean, inCheck: boolean, v: ChessVariant) => {
+    if (v === "atomic" && captured) sounds.playMineBlast();
+    else if (inCheck) sounds.playChessCheck();
+    else if (san.includes("=")) sounds.playChessPromote();
+    else if (san.startsWith("O-O")) sounds.playChessCastle();
+    else if (captured) sounds.playChessCapture();
+    else sounds.playChessMove();
+  };
+
+  // AI Bot Move Trigger
+  useEffect(() => {
+    if (!isActive || !isLocalArenaMode || localPassAndPlay || gameResult || reviewIdx !== null) {
+      setThinking(false);
+      return;
+    }
+    const turnNow = parseBoardFromFen(fen).turn;
+    const aiColor: Color = playerColor === "w" ? "b" : "w";
+    if (turnNow !== aiColor) {
+      setThinking(false);
+      return;
+    }
+
+    let cancelled = false;
+    setThinking(true);
+    const tierToUse: AiTier = mode === "endgames" ? "master" : selectedBot.engineTier;
+
+    const timer = window.setTimeout(async () => {
+      const analysis = await runEngine(fen, tierToUse, effectiveVariant, checks);
+      if (cancelled) return;
+      if (analysis) {
+        const from = analysis.bestMoveUci.slice(0, 2) as Square;
+        const to = analysis.bestMoveUci.slice(2, 4) as Square;
+        const promo = analysis.bestMoveUci[4] as PieceSymbol | undefined;
+        const histFens = [initialBoardFen, ...moveLog.map((m) => m.fenAfter)];
+        const applied = applyVariantMove(fen, { from, to, promotion: promo }, effectiveVariant, checks, histFens);
+        if (applied.ok) {
+          playSoundFromResult(applied.san, applied.captured, applied.inCheck, effectiveVariant);
+          setFen(applied.fen);
+          setChecks({ whiteChecks: applied.whiteChecks, blackChecks: applied.blackChecks });
+          setMoveLog((prev) => [
+            ...prev,
+            {
+              san: applied.san,
+              uci: applied.uci,
+              fenAfter: applied.fen,
+              whiteChecks: applied.whiteChecks,
+              blackChecks: applied.blackChecks,
+            },
+          ]);
+          setEvalState({ cp: analysis.evalCp, mateIn: analysis.mateIn });
+          if (applied.isGameOver && applied.winner) {
+            setGameResult({ winner: applied.winner, reason: applied.endReason });
+          }
+          if (timePreset !== "untimed" && mode !== "endgames") {
+            const inc = TIME_PRESETS[timePreset].incMs;
+            if (aiColor === "w") setWhiteMs((v) => v + inc);
+            else setBlackMs((v) => v + inc);
+          }
+        }
+      }
+      setThinking(false);
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    isActive,
+    isLocalArenaMode,
+    localPassAndPlay,
+    gameResult,
+    reviewIdx,
+    fen,
+    playerColor,
+    mode,
+    selectedBot.engineTier,
+    effectiveVariant,
+    checks,
+    initialBoardFen,
+    moveLog,
+    timePreset,
+    runEngine,
+  ]);
+
+  const startBoard = (opts: {
+    targetMode?: ChessMode;
+    v?: ChessVariant;
+    side?: Color;
+    customFen?: string;
+    resetPassPlay?: boolean;
+  } = {}) => {
+    const nextVariant = opts.v ?? (opts.targetMode === "variants" ? variant : "standard");
+    const nextSide = opts.side ?? playerColor;
+    const startFen = opts.customFen ?? initialFenForVariant(nextVariant);
+    recordedGameRef.current = false;
+    setInitialBoardFen(startFen);
+    setFen(startFen);
+    setPlayerColor(nextSide);
+    setFlipped(nextSide === "b");
+    setChecks({ whiteChecks: 0, blackChecks: 0 });
+    setMoveLog([]);
+    setReviewIdx(null);
+    setSelected(null);
+    setLegalTargets([]);
+    setHintMove(null);
+    setGameResult(null);
+    setAiRewardBanner("");
+    setCoachAlert("");
+    setEvalState({ cp: 10 });
+    setWhiteMs(TIME_PRESETS[timePreset].ms);
+    setBlackMs(TIME_PRESETS[timePreset].ms);
+    if (opts.resetPassPlay !== undefined) setLocalPassAndPlay(opts.resetPassPlay);
+  };
+
+  const undoTurn = () => {
+    if (thinking || moveLog.length === 0 || !isLocalArenaMode) return;
+    const sliceCount = localPassAndPlay ? 1 : parseBoardFromFen(fen).turn === playerColor && moveLog.length >= 2 ? 2 : 1;
+    const trimmed = moveLog.slice(0, moveLog.length - sliceCount);
+    const last = trimmed[trimmed.length - 1];
+    recordedGameRef.current = false;
+    setGameResult(null);
+    setReviewIdx(null);
+    setCoachAlert("");
+    setMoveLog(trimmed);
+    setFen(last ? last.fenAfter : initialBoardFen);
+    setChecks(last ? { whiteChecks: last.whiteChecks, blackChecks: last.blackChecks } : { whiteChecks: 0, blackChecks: 0 });
+    setSelected(null);
+    setLegalTargets([]);
+    setHintMove(null);
+  };
+
+  const selectPuzzle = useCallback((idx: number, autoHint = false) => {
+    const safeIdx = ((idx % CHESS_PUZZLES.length) + CHESS_PUZZLES.length) % CHESS_PUZZLES.length;
+    const p = CHESS_PUZZLES[safeIdx];
+    setPuzzleIdx(safeIdx);
+    setPuzzleFen(p.fen);
+    setPuzzleStep(0);
+    setPuzzleStatus("solving");
+    setPuzzleShowHintText(autoHint);
+    setSelected(null);
+    setLegalTargets([]);
+    setHintMove(null);
+    setFlipped(parseBoardFromFen(p.fen).turn === "b");
+  }, []);
+
+  const startPuzzleRush = () => {
+    rushSubmittedRef.current = false;
+    setPuzzleSubMode("rush");
+    setRushScore(0);
+    setRushStrikes(0);
+    setRushSecLeft(180);
+    setRushActive(true);
+    setPuzzleStreak(0);
+    selectPuzzle(0);
+  };
+
+  const executePlayerMove = useCallback(
+    async (from: Square, to: Square, promotion?: PieceSymbol) => {
+      setSelected(null);
+      setLegalTargets([]);
+      setHintMove(null);
+      setPendingPromo(null);
+
+      if (isLocalArenaMode) {
+        if (reviewIdx !== null) return;
+        const prevEvalCp = evalState.cp;
+        const histFens = [initialBoardFen, ...moveLog.map((m) => m.fenAfter)];
+        const applied = applyVariantMove(fen, { from, to, promotion }, effectiveVariant, checks, histFens);
+        if (!applied.ok) return;
+
+        playSoundFromResult(applied.san, applied.captured, applied.inCheck, effectiveVariant);
+        if (timePreset !== "untimed" && mode !== "endgames") {
+          const inc = TIME_PRESETS[timePreset].incMs;
+          if (parseBoardFromFen(fen).turn === "w") setWhiteMs((v) => v + inc);
+          else setBlackMs((v) => v + inc);
+        }
+
+        setFen(applied.fen);
+        setChecks({ whiteChecks: applied.whiteChecks, blackChecks: applied.blackChecks });
+        const nextEntry: MoveLogEntry = {
+          san: applied.san,
+          uci: applied.uci,
+          fenAfter: applied.fen,
+          whiteChecks: applied.whiteChecks,
+          blackChecks: applied.blackChecks,
+        };
+        setMoveLog((prev) => [...prev, nextEntry]);
+
+        if (applied.isGameOver && applied.winner) {
+          setGameResult({ winner: applied.winner, reason: applied.endReason });
+        }
+
+        if (effectiveVariant === "standard") {
+          void runEngine(applied.fen, "club", "standard").then((post) => {
+            if (!post) return;
+            setEvalState({ cp: post.evalCp, mateIn: post.mateIn });
+            const cpLoss = playerColor === "w" ? Math.max(0, prevEvalCp - post.evalCp) : Math.max(0, post.evalCp - prevEvalCp);
+            const quality = classifyMoveDelta(cpLoss);
+            if ((profile.coachUnlocked || profile.level >= 4) && quality === "Blunder") {
+              setCoachAlert(`Coach Warning: ${applied.san} was a blunder (-${(cpLoss / 100).toFixed(1)}). You can Undo & retry!`);
+            } else {
+              setCoachAlert("");
+            }
+            setMoveLog((prev) => {
+              const copy = [...prev];
+              const idx = copy.length - 1;
+              if (idx >= 0 && copy[idx].fenAfter === applied.fen) {
+                copy[idx] = { ...copy[idx], cpAfter: post.evalCp, quality };
+              }
+              return copy;
+            });
+          });
+        }
+        return;
+      }
+
+      if (mode === "pvp" && activePvp) {
+        try {
+          const optimistic = applyVariantMove(
+            activePvp.fen,
+            { from, to, promotion },
+            effectiveVariant,
+            { whiteChecks: activePvp.whiteChecks || 0, blackChecks: activePvp.blackChecks || 0 }
+          );
+          if (!optimistic.ok) {
+            onNotify(optimistic.error || "Illegal move.");
+            return;
+          }
+          playSoundFromResult(optimistic.san, optimistic.captured, optimistic.inCheck, effectiveVariant);
+          setPvpBusy(true);
+          const res = await chessActionApi(source, {
+            action: "move",
+            matchId: activePvp.matchId,
+            move: { from, to, ...(promotion ? { promotion } : {}) },
+          });
+          if (res.match) {
+            const nextM = res.match as PvpMatch;
+            setActivePvp(nextM);
+            if (
+              nextM.status === "finished" &&
+              ((nextM.winner === "w" && nextM.whiteId === profile.userId) ||
+                (nextM.winner === "b" && nextM.blackId === profile.userId))
+            ) {
+              sounds.playWin();
+              void confetti({ particleCount: 70, spread: 70, origin: { y: 0.65 } });
+            }
+          }
+        } catch (err) {
+          onNotify(err instanceof Error ? err.message : "Move rejected by server.");
+        } finally {
+          setPvpBusy(false);
+        }
+        return;
+      }
+
+      if (mode === "puzzles" && puzzleStatus === "solving") {
+        const expectedUci = currentPuzzle.solutionUci[puzzleStep];
+        const attemptedUci = `${from}${to}${promotion ?? ""}`;
+        if (attemptedUci !== expectedUci) {
+          sounds.playPulseTrap();
+          if (puzzleSubMode === "rush" && rushActive) {
+            const nextStrikes = rushStrikes + 1;
+            setRushStrikes(nextStrikes);
+            setPuzzleStreak(0);
+            if (nextStrikes >= 3) {
+              setRushActive(false);
+            } else {
+              selectPuzzle(puzzleIdx + 1);
+            }
+            return;
+          }
+          setPuzzleStatus("wrong");
+          setPuzzleStreak(0);
+          return;
+        }
+
+        const res = applyVariantMove(puzzleFen, { from, to, promotion }, "standard", { whiteChecks: 0, blackChecks: 0 });
+        if (!res.ok) return;
+        playSoundFromResult(res.san, res.captured, res.inCheck, "standard");
+        const nextStep = puzzleStep + 1;
+
+        if (nextStep >= currentPuzzle.solutionUci.length) {
+          setPuzzleFen(res.fen);
+          setPuzzleStep(nextStep);
+          setPuzzleStreak((s) => s + 1);
+          sounds.playWin();
+
+          if (puzzleSubMode === "rush" && rushActive) {
+            setRushScore((s) => s + 1);
+            window.setTimeout(() => selectPuzzle(puzzleIdx + 1), 240);
+            return;
+          }
+
+          setPuzzleStatus("solved");
+          void confetti({ particleCount: 60, spread: 60, origin: { y: 0.65 }, colors: ["#a4eb67", "#f0c44d"] });
+          chessActionApi(source, { action: "solvePuzzle", puzzleId: currentPuzzle.id })
+            .then((r) => {
+              if (r.profile) onProfileUpdate(r.profile as PlayerProfile);
+              onNotify(`Puzzle solved! +${r.xpGain} XP • +${r.coinGain} Coins`);
+            })
+            .catch(() => undefined);
+          return;
+        }
+
+        setPuzzleFen(res.fen);
+        setPuzzleStep(nextStep);
+        const replyUci = currentPuzzle.solutionUci[nextStep];
+        window.setTimeout(() => {
+          const reply = applyVariantMove(
+            res.fen,
+            {
+              from: replyUci.slice(0, 2),
+              to: replyUci.slice(2, 4),
+              promotion: replyUci[4] as PieceSymbol | undefined,
+            },
+            "standard",
+            { whiteChecks: 0, blackChecks: 0 }
+          );
+          if (reply.ok) {
+            playSoundFromResult(reply.san, reply.captured, reply.inCheck, "standard");
+            setPuzzleFen(reply.fen);
+            setPuzzleStep(nextStep + 1);
+          }
+        }, 280);
+      }
+    },
+    [
+      isLocalArenaMode,
+      reviewIdx,
+      evalState.cp,
+      initialBoardFen,
+      moveLog,
+      fen,
+      effectiveVariant,
+      checks,
+      timePreset,
+      mode,
+      runEngine,
+      playerColor,
+      profile.coachUnlocked,
+      profile.level,
+      profile.userId,
+      activePvp,
+      source,
+      onNotify,
+      puzzleStatus,
+      currentPuzzle,
+      puzzleStep,
+      puzzleSubMode,
+      rushActive,
+      rushStrikes,
+      selectPuzzle,
+      puzzleIdx,
+      puzzleFen,
+      onProfileUpdate,
+    ]
+  );
+
+  const canMoveSide = useMemo(() => {
+    if (isLocalArenaMode) {
+      if (thinking || gameResult || reviewIdx !== null) return null;
+      if (localPassAndPlay) return activeTurn;
+      return activeTurn === playerColor ? playerColor : null;
+    }
+    if (mode === "pvp" && activePvp) {
+      if (pvpBusy || (activePvp.status !== "active" && !(activePvp.status === "waiting" && activePvp.moves.length === 0))) {
+        return null;
+      }
+      if (activeTurn === "w" && activePvp.whiteId === profile.userId) return "w";
+      if (activeTurn === "b" && activePvp.blackId === profile.userId) return "b";
+      return null;
+    }
+    if (mode === "puzzles") {
+      if (puzzleSubMode === "rush" && !rushActive) return null;
+      return puzzleStatus === "solving" ? activeTurn : null;
+    }
+    return null;
+  }, [isLocalArenaMode, thinking, gameResult, reviewIdx, localPassAndPlay, activeTurn, playerColor, mode, activePvp, pvpBusy, source, profile.userId, puzzleSubMode, rushActive, puzzleStatus]);
+
+  const handleSquareClick = useCallback(
+    (square: Square) => {
+      if (!canMoveSide || pendingPromo) return;
+      const legal = generateLegalVariantMoves(activeFen, effectiveVariant);
+
+      if (selected && legalTargets.includes(square)) {
+        const matches = legal.filter((m) => m.from === selected && m.to === square);
+        if (matches.some((m) => m.promotion)) {
+          setPendingPromo({ from: selected, to: square });
+          return;
+        }
+        void executePlayerMove(selected, square);
+        return;
+      }
+
+      if (selected === square) {
+        setSelected(null);
+        setLegalTargets([]);
+        return;
+      }
+
+      const parsed = parseBoardFromFen(activeFen);
+      const sqR = 8 - Number(square[1]);
+      const sqC = square.charCodeAt(0) - 97;
+      const piece = parsed.board[sqR]?.[sqC];
+      if (piece && piece.color === canMoveSide) {
+        setSelected(square);
+        setLegalTargets(legal.filter((m) => m.from === square).map((m) => m.to));
+      } else {
+        setSelected(null);
+        setLegalTargets([]);
+      }
+    },
+    [canMoveSide, pendingPromo, activeFen, effectiveVariant, selected, legalTargets, executePlayerMove]
+  );
+
+  const handleUseHint = async () => {
+    if (profile.hintsBalance <= 0) {
+      onOpenShop("pack_chess_hints_10");
+      return;
+    }
+    try {
+      const res = await chessActionApi(source, { action: "useHint" });
+      if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
+
+      if (mode === "puzzles") {
+        const uci = currentPuzzle.solutionUci[puzzleStep];
+        if (uci) {
+          setHintMove({ from: uci.slice(0, 2) as Square, to: uci.slice(2, 4) as Square });
+          setPuzzleShowHintText(true);
+        }
+        return;
+      }
+
+      const analysis = await runEngine(activeFen, "master", effectiveVariant, checks);
+      if (analysis) {
+        setHintMove({
+          from: analysis.bestMoveUci.slice(0, 2) as Square,
+          to: analysis.bestMoveUci.slice(2, 4) as Square,
+        });
+        onNotify(`Coach suggests: ${analysis.bestMoveSan}`);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Could not load hint.");
+    }
+  };
+
+  const handleCreatePvp = async () => {
+    setPvpBusy(true);
+    try {
+      const res = await chessActionApi(source, {
+        action: "create",
+        timeControl: pvpTimeControl,
+        variant: pvpVariant,
+      });
+      const created = res.match as PvpMatch;
+      const link = String(res.inviteLink || buildShareLink(botUsername, `chess_${created.matchId}`));
+      setActivePvp(created);
+      setPvpInviteLink(link);
+      setFlipped(false);
+      refreshPvpList();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Could not create PvP duel.");
+    } finally {
+      setPvpBusy(false);
+    }
+  };
+
+  const handleQuickMatch = async () => {
+    setPvpBusy(true);
+    try {
+      const res = await chessActionApi(source, {
+        action: "quickMatch",
+        timeControl: pvpTimeControl,
+        variant: pvpVariant,
+      });
+      if (res.match) {
+        const m = res.match as PvpMatch;
+        setActivePvp(m);
+        setFlipped(m.blackId === profile.userId);
+        const link = String(res.inviteLink || buildShareLink(botUsername, `chess_${m.matchId}`));
+        const isMatched = Boolean(res.matched);
+        setPvpInviteLink(isMatched ? "" : link);
+        onNotify(
+          isMatched
+            ? `Matched online vs ${m.whiteId === profile.userId ? m.blackName : m.whiteName}!`
+            : "Waiting in public lobby — share link or let another player tap Quick Match!"
+        );
+        refreshPvpList();
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Could not join matchmaking queue.");
+    } finally {
+      setPvpBusy(false);
+    }
+  };
+
+  const handleJoinLobbyMatch = async (matchId: string) => {
+    setPvpBusy(true);
+    try {
+      const res = await chessActionApi(source, { action: "join", matchId });
+      if (res.match) {
+        const m = res.match as PvpMatch;
+        setActivePvp(m);
+        setFlipped(m.blackId === profile.userId);
+        refreshPvpList();
+        onNotify(`Joined ${m.whiteName} vs ${m.blackName}!`);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Could not join table.");
+    } finally {
+      setPvpBusy(false);
+    }
+  };
+
+  const shareInviteLink = (link: string) => {
+    const text = "I challenge you to a 3D Chess duel on Checkmate3D! Tap to join as Black:";
+    const tg = getTelegramWebApp();
+    if (tg?.openTelegramLink) {
+      tg.openTelegramLink(`https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(text)}`);
+      return;
+    }
+    if (navigator.clipboard) {
+      void navigator.clipboard.writeText(`${text} ${link}`).then(() => onNotify("Challenge link copied!"));
+    }
+  };
+
+  const lastMoveForBoard = useMemo(() => {
+    if (mode === "pvp" && activePvp?.moves.length) {
+      const m = activePvp.moves[activePvp.moves.length - 1];
+      return { from: m.uci.slice(0, 2) as Square, to: m.uci.slice(2, 4) as Square };
+    }
+    if (isLocalArenaMode) {
+      const entry = reviewIdx !== null ? moveLog[reviewIdx] : moveLog[moveLog.length - 1];
+      if (entry) return { from: entry.uci.slice(0, 2) as Square, to: entry.uci.slice(2, 4) as Square };
+    }
+    return null;
+  }, [mode, activePvp, isLocalArenaMode, moveLog, reviewIdx]);
+
+  const checkedSquare = useMemo(() => {
+    const parsed = parseBoardFromFen(activeFen);
+    if (!isInCheckVariant(parsed.board, parsed.turn, effectiveVariant)) return null;
+    const rc = findKingRC(parsed.board, parsed.turn);
+    return rc ? (`${String.fromCharCode(97 + rc.c)}${8 - rc.r}` as Square) : null;
+  }, [activeFen, effectiveVariant]);
+
+  const accuracyPct = useMemo(() => {
+    const classified = moveLog.filter((m) => m.quality);
+    if (!classified.length) return null;
+    const weights: Record<MoveQuality, number> = { Best: 100, Good: 88, Inaccuracy: 68, Mistake: 42, Blunder: 15 };
+    return Math.round(classified.reduce((acc, m) => acc + weights[m.quality!], 0) / classified.length);
+  }, [moveLog]);
+
+  const statusText = useMemo(() => {
+    if (mode === "puzzles") {
+      if (puzzleSubMode === "rush") {
+        if (!rushActive && (rushSecLeft === 0 || rushStrikes >= 3)) {
+          return `Puzzle Rush Complete — Score ${rushScore} (${rushStrikes}/3 strikes).`;
+        }
+        return rushActive
+          ? `Rush Active: Find ${activeTurn === "w" ? "White" : "Black"}'s best move!`
+          : "Tap Start 3m Rush to sprint through escalating tactics.";
+      }
+      if (puzzleStatus === "solved") return "Solved! Next tactic ready.";
+      if (puzzleStatus === "wrong") return "Not quite — retry or tap Hint.";
+      return `Find the sharpest move for ${activeTurn === "w" ? "White" : "Black"}.`;
+    }
+    if (mode === "pvp") {
+      if (!activePvp) return "Create a 1v1 challenge link (Standard or Variants) or pick a duel below.";
+      if (activePvp.status === "waiting") return "Waiting for opponent to open your invite link (you can play White's 1st move now).";
+      if (activePvp.status === "finished") {
+        const reason = activePvp.endReason.replace(/_/g, " ");
+        if (activePvp.winner === "draw") return `Match drawn (${reason}).`;
+        return `${activePvp.winner === "w" ? activePvp.whiteName : activePvp.blackName} wins by ${reason}!`;
+      }
+      return activeTurn === "w" ? `${activePvp.whiteName} (White) to move` : `${activePvp.blackName} (Black) to move`;
+    }
+    if (gameResult) {
+      const reason = gameResult.reason.replace(/_/g, " ");
+      if (gameResult.winner === "draw") return `Game Drawn (${reason}).`;
+      if (localPassAndPlay) return `${gameResult.winner === "w" ? "White" : "Black"} wins by ${reason}!`;
+      return gameResult.winner === playerColor ? `Victory by ${reason}!` : `Defeated by ${reason}.`;
+    }
+    if (thinking) return `${mode === "endgames" ? "Endgame Master" : selectedBot.name} is calculating…`;
+    if (localPassAndPlay) return `${activeTurn === "w" ? "White" : "Black"}'s move (2P Pass & Play)`;
+    return activeTurn === playerColor ? "Your move." : "Opponent's turn.";
+  }, [
+    mode,
+    puzzleSubMode,
+    rushActive,
+    rushSecLeft,
+    rushStrikes,
+    rushScore,
+    activeTurn,
+    puzzleStatus,
+    activePvp,
+    gameResult,
+    localPassAndPlay,
+    playerColor,
+    thinking,
+    selectedBot.name,
+  ]);
+
+  const whiteBarPct = evalToWhitePercent(evalState.cp, evalState.mateIn);
+  const openingUnlocked = profile.level >= 2 || profile.coachUnlocked;
+  const coachAnalyticsUnlocked = profile.level >= 4 || profile.coachUnlocked;
+
+  return (
+    <section className="arena-panel" aria-label="Checkmate3D Chess Arena">
+      {/* Sub-mode Switcher */}
+      <div className="submode-bar no-scrollbar" role="tablist" aria-label="Chess game modes">
+        {[
+          { id: "play" as ChessMode, label: "Play & Bots", icon: Bot },
+          { id: "variants" as ChessMode, label: "Variants", icon: Sparkles },
+          { id: "puzzles" as ChessMode, label: "Puzzle Rush", icon: Puzzle },
+          { id: "endgames" as ChessMode, label: "Endgames", icon: GraduationCap },
+          { id: "pvp" as ChessMode, label: "1v1 Duels", icon: Swords },
+        ].map((tab) => {
+          const Icon = tab.icon;
+          const active = mode === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              className={active ? "is-active" : ""}
+              onClick={() => {
+                setMode(tab.id);
+                setSelected(null);
+                setLegalTargets([]);
+                setHintMove(null);
+                if (tab.id === "play") startBoard({ targetMode: "play", v: "standard" });
+                else if (tab.id === "variants") startBoard({ targetMode: "variants", v: variant === "standard" ? "three_check" : variant });
+                else if (tab.id === "endgames") {
+                  startBoard({ targetMode: "endgames", v: "standard", side: "w", customFen: selectedEndgame.fen, resetPassPlay: false });
+                } else if (tab.id === "puzzles") {
+                  setFlipped(parseBoardFromFen(puzzleFen).turn === "b");
+                }
+              }}
+            >
+              <Icon size={14} aria-hidden="true" /> {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Mode Controls: Play & Bots */}
+      {mode === "play" && (
+        <div className="chess-toolbar">
+          <div className="chess-select-group">
+            <label>
+              <span>Rival</span>
+              <select
+                value={selectedBot.id}
+                onChange={(e) => {
+                  const found = BOT_ROSTER.find((b) => b.id === e.target.value);
+                  if (!found) return;
+                  const missingStage = found.requiresBotId && !profile.defeatedBots.includes(found.requiresBotId) ? found.requiresBotId : null;
+                  const levelLocked = Boolean(found.minLevel && profile.level < found.minLevel);
+                  if ((levelLocked || missingStage) && !profile.coachUnlocked) {
+                    if (missingStage) {
+                      const reqBot = BOT_ROSTER.find((b) => b.id === missingStage);
+                      onNotify(`Beat S${reqBot?.stage ?? ""} ${reqBot?.name ?? missingStage} first (or unlock Coach Pass) to challenge ${found.name}.`);
+                    } else {
+                      onNotify(`${found.name} unlocks at Level ${found.minLevel} or with Grandmaster Coach Pass.`);
+                    }
+                    return;
+                  }
+                  setSelectedBot(found);
+                  setLocalPassAndPlay(false);
+                }}
+              >
+                {BOT_ROSTER.map((b) => {
+                  const stageLocked = Boolean(b.requiresBotId && !profile.defeatedBots.includes(b.requiresBotId));
+                  const levelLocked = Boolean(b.minLevel && profile.level < b.minLevel);
+                  const locked = (stageLocked || levelLocked) && !profile.coachUnlocked;
+                  const cleared = profile.defeatedBots.includes(b.id);
+                  return (
+                    <option key={b.id} value={b.id}>
+                      {locked ? (stageLocked ? `[Stage S${b.stage - 1}] ` : `[Lv.${b.minLevel}] `) : cleared ? "✓ " : ""}
+                      S{b.stage} {b.name} ({b.elo})
+                    </option>
+                  );
+                })}
+              </select>
+            </label>
+            <label>
+              <span>Clock</span>
+              <select
+                value={timePreset}
+                onChange={(e) => {
+                  const nextPreset = e.target.value as TimePreset;
+                  setTimePreset(nextPreset);
+                  setWhiteMs(TIME_PRESETS[nextPreset].ms);
+                  setBlackMs(TIME_PRESETS[nextPreset].ms);
+                }}
+              >
+                {(Object.keys(TIME_PRESETS) as TimePreset[]).map((p) => (
+                  <option key={p} value={p}>
+                    {TIME_PRESETS[p].label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <div className="chess-action-pills">
+            <button
+              type="button"
+              className={localPassAndPlay ? "btn-volt-sm" : "btn-ghost-sm"}
+              onClick={() => startBoard({ targetMode: "play", v: "standard", side: "w", resetPassPlay: !localPassAndPlay })}
+              title="Play two players on the same screen"
+            >
+              <Users size={14} aria-hidden="true" /> 2P
+            </button>
+            <button type="button" className="btn-primary-sm" onClick={() => startBoard({ side: "w", resetPassPlay: false })}>
+              <RotateCcw size={14} aria-hidden="true" /> White
+            </button>
+            <button type="button" className="btn-ghost-sm" onClick={() => startBoard({ side: "b", resetPassPlay: false })}>
+              Black
+            </button>
+            <button type="button" className="btn-ghost-sm" onClick={undoTurn} disabled={thinking || moveLog.length === 0}>
+              <Undo2 size={14} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Mode Controls: Chess Variants */}
+      {mode === "variants" && (
+        <div className="variant-controls-wrap">
+          <div className="chip-row" role="group" aria-label="Select Chess Variant">
+            {(["chess960", "three_check", "king_of_the_hill", "horde", "atomic"] as ChessVariant[]).map((v) => (
+              <button
+                key={v}
+                type="button"
+                className={`chip-btn ${variant === v ? "is-active" : ""}`}
+                onClick={() => {
+                  setVariant(v);
+                  startBoard({ targetMode: "variants", v, side: "w" });
+                }}
+              >
+                {VARIANT_INFO[v].label}
+              </button>
+            ))}
+          </div>
+          <div className="variant-rule-bar">
+            <span>{VARIANT_INFO[effectiveVariant].ruleSummary}</span>
+            <div className="chess-action-pills">
+              {effectiveVariant === "three_check" && (
+                <span className="mult-pill">
+                  Checks W:{checks.whiteChecks}/3 · B:{checks.blackChecks}/3
+                </span>
+              )}
+              <button
+                type="button"
+                className={localPassAndPlay ? "btn-volt-sm" : "btn-ghost-xs"}
+                onClick={() => startBoard({ targetMode: "variants", v: effectiveVariant, side: "w", resetPassPlay: !localPassAndPlay })}
+              >
+                <Users size={13} /> {localPassAndPlay ? "2P On" : "vs AI"}
+              </button>
+              <button
+                type="button"
+                className="btn-primary-sm"
+                onClick={() => startBoard({ targetMode: "variants", v: effectiveVariant, side: playerColor })}
+              >
+                <RotateCcw size={13} /> New {effectiveVariant === "chess960" ? "Seed" : "Game"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Mode Controls: Puzzle Rush & Daily Tactics */}
+      {mode === "puzzles" && (
+        <div className="chess-toolbar">
+          <div className="chess-action-pills">
+            <button
+              type="button"
+              className={`chip-btn ${puzzleSubMode === "tactics" ? "is-active" : ""}`}
+              onClick={() => { setPuzzleSubMode("tactics"); setRushActive(false); selectPuzzle(puzzleIdx); }}
+            >
+              Daily &amp; Tactics
+            </button>
+            <button
+              type="button"
+              className={`chip-btn ${puzzleSubMode === "rush" ? "is-active" : ""}`}
+              onClick={startPuzzleRush}
+            >
+              <Timer size={13} aria-hidden="true" /> 3m Puzzle Rush
+            </button>
+          </div>
+
+          {puzzleSubMode === "rush" ? (
+            <div className="chess-action-pills">
+              <span className="mult-pill"><Flame size={13} /> {rushScore}</span>
+              <span className="streak-chip">{formatClock(rushSecLeft * 1000)}</span>
+              <span className="rush-hearts" aria-label={`${3 - rushStrikes} lives remaining`}>
+                {[0, 1, 2].map((i) => (
+                  <Heart key={i} size={13} fill={i < 3 - rushStrikes ? "#ef5f57" : "none"} className={i < 3 - rushStrikes ? "text-coral" : "text-muted"} />
+                ))}
+              </span>
+              {!rushActive && (
+                <button type="button" className="btn-volt-sm" onClick={startPuzzleRush}>Restart Rush</button>
+              )}
+            </div>
+          ) : (
+            <div className="chess-action-pills">
+              <div className="puzzle-meta">
+                <strong>{currentPuzzle.title} ({currentPuzzle.rating})</strong>
+              </div>
+              <span className="streak-chip">Best Rush {profile.bestPuzzleRush}</span>
+              {puzzleStatus === "wrong" && (
+                <button type="button" className="btn-primary-sm" onClick={() => selectPuzzle(puzzleIdx)}>Retry</button>
+              )}
+              <button type="button" className="btn-ghost-sm" onClick={() => selectPuzzle(puzzleIdx + 1)}>Next</button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Mode Controls: Endgame Drills */}
+      {mode === "endgames" && (
+        <div className="variant-controls-wrap">
+          <div className="chip-row" role="group" aria-label="Select Endgame Drill">
+            {ENDGAME_DRILLS.map((eg) => (
+              <button
+                key={eg.id}
+                type="button"
+                className={`chip-btn ${selectedEndgame.id === eg.id ? "is-active" : ""}`}
+                onClick={() => {
+                  setSelectedEndgame(eg);
+                  startBoard({ targetMode: "endgames", v: "standard", side: parseBoardFromFen(eg.fen).turn, customFen: eg.fen, resetPassPlay: false });
+                }}
+              >
+                {profile.defeatedBots.includes(eg.id) ? "✓ " : ""}{eg.title}
+              </button>
+            ))}
+          </div>
+          <div className="variant-rule-bar">
+            <span><strong>{selectedEndgame.difficulty}:</strong> {selectedEndgame.goal}</span>
+            <button
+              type="button"
+              className="btn-primary-sm"
+              onClick={() => startBoard({ targetMode: "endgames", v: "standard", side: parseBoardFromFen(selectedEndgame.fen).turn, customFen: selectedEndgame.fen, resetPassPlay: false })}
+            >
+              <RotateCcw size={13} /> Reset Drill
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Mode Controls: 1v1 Server-Validated Duels */}
+      {mode === "pvp" && (
+        <div className="chess-toolbar">
+          <div className="chess-select-group">
+            <label>
+              <span>Variant</span>
+              <select value={pvpVariant} onChange={(e) => setPvpVariant(e.target.value as ChessVariant)}>
+                {(Object.keys(VARIANT_INFO) as ChessVariant[]).map((v) => (
+                  <option key={v} value={v}>{VARIANT_INFO[v].label}</option>
+                ))}
+              </select>
+            </label>
+            <label>
+              <span>Clock</span>
+              <select value={pvpTimeControl} onChange={(e) => setPvpTimeControl(e.target.value as "untimed" | "bullet" | "blitz" | "rapid")}>
+                <option value="blitz">3+2 Blitz</option>
+                <option value="rapid">10+0 Rapid</option>
+                <option value="bullet">1+0 Bullet</option>
+                <option value="untimed">Daily Async</option>
+              </select>
+            </label>
+            <button type="button" className="btn-volt-sm" onClick={handleQuickMatch} disabled={pvpBusy}>
+              <Zap size={14} aria-hidden="true" /> Quick Match
+            </button>
+            <button type="button" className="btn-primary-sm" onClick={handleCreatePvp} disabled={pvpBusy}>
+              <Swords size={14} aria-hidden="true" /> Host Link
+            </button>
+          </div>
+          {activePvp && (
+            <div className="chess-action-pills">
+              {activePvp.variant === "three_check" && (
+                <span className="mult-pill">Checks W:{activePvp.whiteChecks || 0}/3 · B:{activePvp.blackChecks || 0}/3</span>
+              )}
+              {pvpInviteLink && activePvp.status === "waiting" && (
+                <button type="button" className="btn-volt-sm" onClick={() => shareInviteLink(pvpInviteLink)}>
+                  <Share2 size={14} aria-hidden="true" /> Send Invite
+                </button>
+              )}
+              {activePvp.status === "active" && (
+                <button
+                  type="button"
+                  className="btn-danger-sm"
+                  onClick={() => chessActionApi(source, { action: "resign", matchId: activePvp.matchId }).then((r) => r.match && setActivePvp(r.match as PvpMatch))}
+                >
+                  Resign
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Live Opening Explorer Bar (Earned @ Level 2!) */}
+      {mode === "play" && moveLog.length > 0 && (
+        <div className="opening-explorer-bar">
+          <BookOpen size={14} className="text-volt" aria-hidden="true" />
+          {openingUnlocked ? (
+            <span>
+              {openingMatch ? <strong>{openingMatch.eco} · {openingMatch.name}</strong> : "Middlegame / Custom Structure"}
+            </span>
+          ) : (
+            <span className="text-muted">
+              <Lock size={12} aria-hidden="true" /> Opening Book &amp; ECO Names unlock FREE at Level 2 ({Math.max(0, (LEVEL_THRESHOLDS[1] ?? 120) - profile.totalXp)} XP left)
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Player & Clock Strip */}
+      <div className="chess-clock-strip">
+        <div className={`clock-pill ${activeTurn === (flipped ? "w" : "b") ? "is-turn" : ""}`}>
+          <span>
+            {mode === "play"
+              ? (localPassAndPlay ? "Black Seat" : `${selectedBot.name} (${selectedBot.elo})`)
+              : mode === "variants"
+                ? `${VARIANT_INFO[effectiveVariant].badge} AI`
+                : mode === "endgames"
+                  ? "Endgame Master"
+                  : mode === "pvp" && activePvp
+                    ? (flipped ? activePvp.whiteName : activePvp.blackName)
+                    : currentPuzzle.theme}
+          </span>
+          {(mode === "play" || mode === "variants") && timePreset !== "untimed" && (
+            <strong>{formatClock(flipped ? whiteMs : blackMs)}</strong>
+          )}
+        </div>
+
+        <div className="camera-pills" role="group" aria-label="Camera angle and tools">
+          {(["3d", "cinematic", "top"] as CameraPreset[]).map((cam) => (
+            <button
+              key={cam}
+              type="button"
+              className={cameraPreset === cam ? "is-active" : ""}
+              onClick={() => setCameraPreset(cam)}
+            >
+              {cam === "3d" ? "3D" : cam === "cinematic" ? "Low" : "2D"}
+            </button>
+          ))}
+          <button type="button" onClick={() => setFlipped((f) => !f)} aria-label="Flip board" title="Flip board">
+            <FlipHorizontal2 size={14} aria-hidden="true" />
+          </button>
+          <button type="button" className="hint-pill-btn" onClick={handleUseHint} title="Use Engine Hint">
+            <Lightbulb size={14} aria-hidden="true" /> {profile.hintsBalance}
+          </button>
+        </div>
+      </div>
+
+      {/* Main 3D Stage + Live Eval Bar */}
+      <div className="chess-stage-row">
+        {(mode === "play" || mode === "variants" || mode === "endgames") && (
+          <div className="eval-bar" aria-label={`Position evaluation ${formatEvalLabel(evalState.cp, evalState.mateIn)}`}>
+            <div className="eval-bar-fill" style={{ height: `${whiteBarPct}%` }} />
+            <span className="eval-bar-score">{formatEvalLabel(evalState.cp, evalState.mateIn)}</span>
+          </div>
+        )}
+
+        <ChessBoard3D
+          fen={activeFen}
+          flipped={flipped}
+          theme={profile.equippedChessSkin as ChessThemeId}
+          variant={effectiveVariant}
+          cameraPreset={cameraPreset}
+          selectedSquare={selected}
+          legalTargets={legalTargets}
+          lastMove={lastMoveForBoard}
+          checkedSquare={checkedSquare}
+          hintMove={hintMove}
+          capturedPieces={capturedPiecesProp}
+          disabled={!canMoveSide}
+          isActive={isActive}
+          onSquareClick={handleSquareClick}
+        />
+      </div>
+
+      {/* Bottom Player Strip + Material Advantage + Board Skins */}
+      <div className="chess-clock-strip">
+        <div className={`clock-pill ${activeTurn === (flipped ? "b" : "w") ? "is-turn" : ""}`}>
+          <span>
+            {profile.displayName} ({profile.chessElo} ELO)
+            {capturedData.materialAdvantage !== 0 && (
+              <em className="mat-lead"> {capturedData.materialAdvantage > 0 ? `+${capturedData.materialAdvantage}` : capturedData.materialAdvantage}</em>
+            )}
+          </span>
+          {(mode === "play" || mode === "variants") && timePreset !== "untimed" && (
+            <strong>{formatClock(flipped ? blackMs : whiteMs)}</strong>
+          )}
+        </div>
+        <button type="button" className="btn-star-link" onClick={() => onOpenShop("chess_skin")}>
+          <Sparkles size={13} aria-hidden="true" /> 3D Board Skins
+        </button>
+      </div>
+
+      {/* Coach Blunder Guard Banner */}
+      {coachAlert && (
+        <div className="coach-alert-bar" role="status">
+          <Crown size={14} aria-hidden="true" />
+          <span>{coachAlert}</span>
+        </div>
+      )}
+
+      {/* Status + Reward + Puzzle Hint Strip */}
+      <div className="chess-status-banner" role="status" aria-live="polite">
+        <div className="status-main">
+          {gameResult || activePvp?.status === "finished" ? (
+            <Trophy size={16} className="text-gold" aria-hidden="true" />
+          ) : (
+            <span className={`live-pulse-dot ${thinking ? "is-thinking" : ""}`} aria-hidden="true" />
+          )}
+          <span>{statusText}</span>
+        </div>
+        {aiRewardBanner && <span className="reward-pill">{aiRewardBanner}</span>}
+        {puzzleShowHintText && mode === "puzzles" && (
+          <p className="puzzle-hint-note">{currentPuzzle.hint}</p>
+        )}
+      </div>
+
+      {/* Post-Game Review & Move History Stepper */}
+      {isLocalArenaMode && moveLog.length > 0 && (
+        <div className="review-strip">
+          <div className="review-controls">
+            <button
+              type="button"
+              className="btn-icon-sm"
+              aria-label="Previous move"
+              onClick={() => setReviewIdx((idx) => (idx === null ? moveLog.length - 2 : Math.max(0, idx - 1)))}
+              disabled={reviewIdx === 0}
+            >
+              <ChevronLeft size={15} />
+            </button>
+            <button
+              type="button"
+              className="btn-icon-sm"
+              aria-label="Next move"
+              onClick={() => setReviewIdx((idx) => (idx === null || idx >= moveLog.length - 1 ? null : idx + 1))}
+              disabled={reviewIdx === null}
+            >
+              <ChevronRight size={15} />
+            </button>
+            <button type="button" className="btn-ghost-xs" onClick={() => setReviewIdx(null)} disabled={reviewIdx === null}>
+              <Eye size={13} aria-hidden="true" /> Live
+            </button>
+            {coachAnalyticsUnlocked && accuracyPct !== null ? (
+              <span className="accuracy-chip">Accuracy {accuracyPct}%</span>
+            ) : (
+              <button type="button" className="btn-ghost-xs" onClick={() => onOpenShop("feature")}>
+                <Lock size={12} aria-hidden="true" /> Coach @ Lv.4 / VIP
+              </button>
+            )}
+          </div>
+          <div className="move-chip-rail no-scrollbar">
+            {moveLog.map((m, idx) => (
+              <button
+                key={`${idx}-${m.uci}`}
+                type="button"
+                className={`move-chip ${reviewIdx === idx ? "is-active" : ""} ${coachAnalyticsUnlocked && m.quality ? `quality-${m.quality.toLowerCase()}` : ""}`}
+                onClick={() => setReviewIdx(idx === moveLog.length - 1 ? null : idx)}
+              >
+                {idx % 2 === 0 ? `${Math.floor(idx / 2) + 1}. ` : ""}
+                {m.san}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Public Online Matchmaking Lobby & Personal Duels */}
+      {mode === "pvp" && (openLobby.length > 0 || pvpMatches.length > 0) && (
+        <div className="pvp-list">
+          {openLobby.length > 0 && (
+            <>
+              <div className="pvp-list-head">
+                <span>Open Online Tables ({openLobby.length})</span>
+                <button type="button" className="btn-ghost-xs" onClick={refreshPvpList}>
+                  Refresh
+                </button>
+              </div>
+              <div className="pvp-items">
+                {openLobby.slice(0, 5).map((m) => (
+                  <button
+                    key={`lobby-${m.matchId}`}
+                    type="button"
+                    className="pvp-item"
+                    onClick={() => void handleJoinLobbyMatch(m.matchId)}
+                    disabled={pvpBusy}
+                  >
+                    <span>
+                      Host: <strong>{m.whiteName}</strong> · {VARIANT_INFO[m.variant || "standard"].badge} ({m.timeControlSec ? `${Math.round(m.timeControlSec / 60)}m` : "Async"})
+                    </span>
+                    <small className="text-volt">Join as Black →</small>
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+
+          {pvpMatches.length > 0 && (
+            <>
+              <div className="pvp-list-head">
+                <span>Your 1v1 Duels</span>
+                {pvpInviteLink && (
+                  <button type="button" className="btn-ghost-xs" onClick={() => shareInviteLink(pvpInviteLink)}>
+                    <Copy size={12} aria-hidden="true" /> Copy Last Invite
+                  </button>
+                )}
+              </div>
+              <div className="pvp-items">
+                {pvpMatches.slice(0, 5).map((m) => (
+                  <button
+                    key={m.matchId}
+                    type="button"
+                    className={`pvp-item ${activePvp?.matchId === m.matchId ? "is-selected" : ""}`}
+                    onClick={() => {
+                      setActivePvp(m);
+                      setFlipped(m.blackId === profile.userId);
+                    }}
+                  >
+                    <span>
+                      {m.whiteName} vs {m.blackName}
+                      {m.variant && m.variant !== "standard" ? ` · ${VARIANT_INFO[m.variant].badge}` : ""}
+                    </span>
+                    <small>
+                      <Clock3 size={12} aria-hidden="true" /> {m.status === "finished" ? `Done (${m.winner})` : m.turn === "w" ? "White turn" : "Black turn"}
+                    </small>
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Native Accessible Pawn Promotion Dialog */}
+      <dialog
+        ref={promoDialogRef}
+        className="clash-dialog"
+        aria-labelledby="promo-dialog-title"
+        onCancel={(e) => {
+          e.preventDefault();
+          setPendingPromo(null);
+        }}
+      >
+        <h2 id="promo-dialog-title">Promote Pawn</h2>
+        <p>Select your promotion piece:</p>
+        <div className="promo-grid">
+          {(["q", "r", "b", "n"] as PieceSymbol[]).map((p) => (
+            <button
+              key={p}
+              type="button"
+              className="btn-primary-sm"
+              onClick={() => {
+                if (pendingPromo) void executePlayerMove(pendingPromo.from, pendingPromo.to, p);
+              }}
+            >
+              {p === "q" ? "Queen" : p === "r" ? "Rook" : p === "b" ? "Bishop" : "Knight"}
+            </button>
+          ))}
+        </div>
+      </dialog>
+    </section>
+  );
+}

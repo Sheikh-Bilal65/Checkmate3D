@@ -1,11 +1,31 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
+import Script from "next/script";
 import "./globals.css";
-import { Providers } from "@/components/Providers";
 
 export const metadata: Metadata = {
-  title: "Clash99 — Decentralized P2P Betting Arena",
-  description: "Zero-Bankroll, 100% Provably Fair, Unbannable Web3 Betting Arena for India and the World.",
+  metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL || "https://checkmate3d.app"),
+  title: "Checkmate3D — 3D Chess & Skill Arcade",
+  description:
+    "Play 3D Staunton Chess (8-Stage AI Ladder, Chess960, Three-Check, Atomic & 1v1 PvP Duels), Orbit Crash 3D, Vault Minefield 3D, and Pulse Reflex.",
   manifest: "/manifest.json",
+  openGraph: {
+    title: "Checkmate3D — 3D Chess & Skill Arcade",
+    description: "Sculpted 3D Staunton Chess, online 1v1 duels, provably fair Orbit & Mines, and cross-game XP.",
+    images: ["/checkmate3d-emblem.jpg"],
+  },
+  twitter: {
+    card: "summary",
+    title: "Checkmate3D — 3D Chess & Skill Arcade",
+    description: "Sculpted 3D Staunton Chess, online 1v1 duels, provably fair Orbit & Mines, and cross-game XP.",
+    images: ["/checkmate3d-emblem.jpg"],
+  },
+};
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
+  themeColor: "#070809",
 };
 
 export default function RootLayout({
@@ -15,14 +35,9 @@ export default function RootLayout({
 }) {
   return (
     <html lang="en" suppressHydrationWarning>
-      <head>
-        <script src="https://telegram.org/js/telegram-web-app.js" async />
-      </head>
-      <body
-        suppressHydrationWarning
-        className="min-h-screen bg-clash-dark text-white antialiased selection:bg-clash-green selection:text-black"
-      >
-        <Providers>{children}</Providers>
+      <body className="min-h-screen bg-[#070809] text-[#f3f4ef] antialiased selection:bg-[#a4eb67] selection:text-black">
+        <Script src="https://telegram.org/js/telegram-web-app.js?65" strategy="beforeInteractive" />
+        {children}
       </body>
     </html>
   );

@@ -1,16 +1,23 @@
 {
-  "name": "Clash99 — P2P Web3 Arena",
-  "short_name": "Clash99",
-  "description": "Zero-Bankroll, Provably Fair, Unbannable Decentralized Betting Arena",
+  "name": "Checkmate3D — 3D Chess & Skill Arcade",
+  "short_name": "Checkmate3D",
+  "description": "3D Staunton Chess (AI Ladder, Variants, Puzzle Rush & 1v1 PvP), Orbit Crash 3D, Vault Minefield 3D, and Pulse Reflex built for Telegram Serverless.",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0B0E14",
-  "theme_color": "#00E701",
+  "background_color": "#070809",
+  "theme_color": "#070809",
   "icons": [
     {
-      "src": "/favicon.ico",
-      "sizes": "64x64 32x32 24x24 16x16",
-      "type": "image/x-icon"
+      "src": "/checkmate3d-logo.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/checkmate3d-emblem.jpg",
+      "sizes": "1024x1024",
+      "type": "image/jpeg",
+      "purpose": "any"
     }
   ]
 }

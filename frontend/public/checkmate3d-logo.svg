@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" fill="none">
+  <defs>
+    <linearGradient id="cmBg" x1="0" y1="0" x2="192" y2="192" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#14181e"/>
+      <stop offset="1" stop-color="#070809"/>
+    </linearGradient>
+    <linearGradient id="cmCrown" x1="56" y1="48" x2="136" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.55" stop-color="#f3f4ef"/>
+      <stop offset="1" stop-color="#cbd5e1"/>
+    </linearGradient>
+    <linearGradient id="cmGold" x1="56" y1="108" x2="136" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fde047"/>
+      <stop offset="1" stop-color="#eab308"/>
+    </linearGradient>
+  </defs>
+  <rect width="192" height="192" rx="44" fill="url(#cmBg)"/>
+  <rect x="5" y="5" width="182" height="182" rx="40" stroke="#28303b" stroke-width="4"/>
+  <!-- 3D Isometric Board Plinth -->
+  <polygon points="96,122 158,144 96,166 34,144" fill="#161a1f" stroke="#a4eb67" stroke-width="4" stroke-linejoin="round"/>
+  <polygon points="96,122 127,133 96,144 65,133" fill="#232933"/>
+  <polygon points="96,144 127,155 96,166 65,155" fill="#232933"/>
+  <!-- Gold Beveled Collar -->
+  <rect x="62" y="106" width="68" height="16" rx="7" fill="url(#cmGold)"/>
+  <!-- Faceted King Crown Silhouette -->
+  <path d="M66 106L52 66L80 80L96 46L112 80L140 66L126 106Z" fill="url(#cmCrown)" stroke="#f0c44d" stroke-width="4" stroke-linejoin="round"/>
+  <circle cx="52" cy="64" r="5" fill="#f0c44d"/>
+  <circle cx="140" cy="64" r="5" fill="#f0c44d"/>
+  <!-- Checkmate Volt Cross -->
+  <rect x="92" y="21" width="8" height="22" rx="3" fill="#a4eb67"/>
+  <rect x="85" y="28" width="22" height="8" rx="3" fill="#a4eb67"/>
+</svg>
