@@ -3,6 +3,7 @@ import { and, eq, gte, sql } from 'sdk/db';
 import { players } from '../schema.js';
 import { findCatalogItem } from '../lib/catalog.js';
 import { findMission } from '../lib/progression.js';
+import { awardSeasonXp } from '../lib/seasons.js';
 import {
   claimRewardLedger,
   extractDisplayName,
@@ -170,6 +171,7 @@ export default async function (input, ctx) {
       .run();
 
     const finalPlayer = await grantRankUnlocksIfEligible(updated.rows?.[0] || player);
+    await awardSeasonXp(userId, xpGain);
     return {
       ok: true,
       missionId,

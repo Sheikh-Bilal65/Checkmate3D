@@ -102,6 +102,15 @@ export const STAR_CATALOG = [
     previewAccent: '#38bdf8',
   },
   {
+    sku: 'pass_season_s1',
+    title: 'Season 1 Pass — Crown Rising',
+    description: 'Unlocks the Season 1 premium track: extra coins at every tier plus exclusive cosmetic skins (Solar Flare at Tier 15, Imperial Marble at Tier 25, Cyber Emerald + Crown VIP at Tier 30). Cosmetic only — no XP bonus and no gameplay advantage.',
+    category: 'feature',
+    stars: 199,
+    itemId: 'season_pass_s1',
+    previewAccent: '#f0c44d',
+  },
+  {
     sku: 'frame_crown_vip',
     title: 'Grandmaster Crown VIP',
     description: 'Championship gold profile border and leaderboard crown flair. Cosmetic only — no XP bonus and no gameplay advantage.',

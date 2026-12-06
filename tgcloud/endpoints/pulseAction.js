@@ -3,6 +3,7 @@ import { and, eq, sql } from 'sdk/db';
 import { players, pulseChallenges, sequenceRuns } from '../schema.js';
 import { deriveSequence, randomHex, sha256Hex } from '../lib/fairness.js';
 import { PULSE_STAGES } from '../lib/progression.js';
+import { awardSeasonXp } from '../lib/seasons.js';
 import {
   extractDisplayName,
   getOrCreatePlayer,
@@ -189,6 +190,7 @@ export default async function (input, ctx) {
       .returning()
       .run();
 
+    await awardSeasonXp(userId, xpReward);
     const finalPlayer = await grantRankUnlocksIfEligible(updatedPlayer.rows?.[0] || player);
     return {
       ok: true,
@@ -323,6 +325,7 @@ export default async function (input, ctx) {
       .returning()
       .run();
 
+    await awardSeasonXp(userId, xpGain);
     const finalPlayer = await grantRankUnlocksIfEligible(updated.rows?.[0] || player);
     return {
       profile: publicProfile(finalPlayer),

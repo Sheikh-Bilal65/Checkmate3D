@@ -39,6 +39,10 @@ export interface PlayerProfile {
   bio?: string;
   totalXp: number;
   level: number;
+  prestige: number;
+  seasonXp: number;
+  seasonPass: boolean;
+  tournamentWins: number;
   totalRuns: number;
   dailyStreak: number;
   lastDailyDay: string | null;
@@ -86,6 +90,9 @@ export interface PvpMatch {
   blackChecks?: number;
   status: "waiting" | "active" | "finished" | "aborted";
   winner: "w" | "b" | "draw" | "";
+  rematchOfferBy?: number;
+  rematchOfferAt?: number;
+  rematchOf?: string;
   endReason: string;
   timeControlSec: number;
   incrementSec: number;

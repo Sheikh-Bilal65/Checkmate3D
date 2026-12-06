@@ -42,6 +42,12 @@ export const players = table('players', {
   claimedMissions: json('claimed_missions').default([]),
   questStats: json('quest_stats').default({}),
   starsSpent: integer('stars_spent').notNull().default(0),
+  // P1 seasons / prestige / tournaments (added by fix/p1).
+  seasonXp: integer('season_xp').notNull().default(0),
+  seasonXpSeason: text('season_xp_season').notNull().default(''),
+  seasonPassSeason: text('season_pass_season').notNull().default(''),
+  prestige: integer('prestige').notNull().default(0),
+  tournamentWins: integer('tournament_wins').notNull().default(0),
 }, (t) => ({
   eloIdx: index('idx_players_elo').on(t.chessElo),
   xpIdx: index('idx_players_xp').on(t.totalXp),
@@ -80,6 +86,12 @@ export const chessMatches = table('chess_matches', {
   status: text('status').notNull().default('waiting'),
   winner: text('winner').notNull().default(''),
   endReason: text('end_reason').notNull().default(''),
+  // P1 rematch: offer state lives on the finished match. rematchOfferBy is
+  // the userId that offered, rematchOfferAt is ms epoch; an offer is valid
+  // for 60s. rematchOf links a match created by accepting a rematch.
+  rematchOfferBy: integer('rematch_offer_by').notNull().default(0),
+  rematchOfferAt: integer('rematch_offer_at').notNull().default(0),
+  rematchOf: text('rematch_of').notNull().default(''),
   timeControlSec: integer('time_control_sec').notNull().default(300),
   incrementSec: integer('increment_sec').notNull().default(2),
   whiteTimeMs: integer('white_time_ms').notNull().default(300000),
@@ -234,3 +246,30 @@ export const rateLimits = table('rate_limits', {
   count: integer('count').notNull().default(0),
   windowStart: integer('window_start').notNull().default(0),
 });
+
+// P1 weekly tournaments: one row per UTC week (Mon 00:00 – next Mon 00:00).
+export const tournaments = table('tournaments', {
+  tournamentId: text('tournament_id').primaryKey(),
+  weekId: text('week_id').notNull().unique(),
+  startsAt: integer('starts_at').notNull(),
+  endsAt: integer('ends_at').notNull(),
+  status: text('status').notNull().default('active'), // 'active' | 'ended'
+  createdAt: integer('created_at').notNull(),
+});
+
+// One entry per (tournament, player). Points are updated ONLY from
+// server-settled PvP results (see lib/tournaments.js recordTournamentResult)
+// — never from a client-supplied score.
+export const tournamentEntries = table('tournament_entries', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  tournamentId: text('tournament_id').notNull(),
+  userId: integer('user_id').notNull(),
+  points: integer('points').notNull().default(0),
+  wins: integer('wins').notNull().default(0),
+  draws: integer('draws').notNull().default(0),
+  losses: integer('losses').notNull().default(0),
+  registeredAt: integer('registered_at').notNull(),
+}, (t) => ({
+  tourneyUserUidx: uniqueIndex('uidx_tourney_entry').on(t.tournamentId, t.userId),
+  pointsIdx: index('idx_tourney_points').on(t.tournamentId, t.points),
+}));

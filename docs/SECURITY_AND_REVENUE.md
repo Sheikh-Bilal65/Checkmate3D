@@ -52,6 +52,39 @@
   Telegram payment charge ID. Test payments in Telegram's test
   environment first.
 
+## Seasons, tournaments and matchmaking (P1)
+
+- Season 1 (`SEASON_ID = 'S1'` in `tgcloud/lib/config.js`): 2026-12-07
+  00:00 UTC – 2027-01-18 00:00 UTC, 30 tiers, 100 season XP per tier.
+  Season XP is separate from lifetime XP and is only ever added by the
+  server (`awardSeasonXp` in `tgcloud/lib/seasons.js`), called after a
+  server-validated reward — never from a client-supplied number.
+- Season tier rewards, daily/weekly missions, achievements and prestige
+  are all paid through the `rewardLedger` (one row per user + reward key;
+  credit only on insert), so a retry or double-tap cannot pay twice.
+- Daily missions rotate per UTC day from a fixed pool with a deterministic
+  date seed; progress is computed server-side from stored game tables.
+- The Season Pass (`pass_season_s1`, 199 Stars) is cosmetic-only: extra
+  coins and the skins `solar_flare` / `imperial_marble` / `cyber_emerald` /
+  `crown_vip`. It never sells XP, XP multipliers, hints as a gameplay
+  advantage, or any gameplay advantage. VIP stays cosmetic-only.
+- Weekly tournament: free entry, one per UTC week. Points come only from
+  server-settled PvP results (win 3, draw 1). Prizes (top 3 cosmetic
+  skins + coins, ranks 4–10 coins) are claimed once per tournament via
+  the ledger, only after the week ends.
+- Matchmaking: Quick Match starts at ±200 Elo and widens +100 per 30s
+  waited (cap ±600), computed server-side from the waiting match's
+  `createdAt`. A bot game played while waiting is resigned on match-found
+  (recorded as a loss, no reward), so no reward is ever double-counted.
+- Rematch: 60s window, server-created match with colours swapped, fresh
+  25-coin stake from both players (refunded to the first if the second
+  cannot pay). Friend challenges use `challenge_<matchId>` startParams;
+  the server validates the match is open and the joiner is not the
+  creator.
+- PvP clocks are server-owned: the payload carries stored `whiteTimeMs` /
+  `blackTimeMs` minus elapsed since `lastMoveAt`; timeouts are settled
+  only by the server (`claimTimeout` / move handler).
+
 ## What is NOT sold
 
 - **No paid XP.** XP Surge was removed from the catalog; XP is earned

@@ -11,7 +11,7 @@ import {
   type ApiSource,
 } from "@/lib/api";
 import { sounds } from "@/lib/sound";
-import { getTelegramWebApp, type CatalogItem, type PlayerProfile } from "@/lib/telegram";
+import { getTelegramWebApp, type CatalogItem, type ChessSkinId, type PlayerProfile } from "@/lib/telegram";
 
 interface StarsShopPanelProps {
   source: ApiSource;
@@ -22,6 +22,9 @@ interface StarsShopPanelProps {
   onRefreshProfile: () => Promise<void>;
   onShareReferral: () => void;
   onNotify: (msg: string) => void;
+  // Preview a chess skin on the real 3D board before buying (switches to
+  // the Chess tab with the skin applied temporarily — nothing is equipped).
+  onPreviewSkin?: (skin: ChessSkinId) => void;
 }
 
 export function StarsShopPanel({
@@ -33,6 +36,7 @@ export function StarsShopPanel({
   onRefreshProfile,
   onShareReferral,
   onNotify,
+  onPreviewSkin,
 }: StarsShopPanelProps) {
   const [busySku, setBusySku] = useState<string | null>(null);
   const [filterCat, setFilterCat] = useState<string>(highlightCategory || "all");
@@ -207,6 +211,11 @@ export function StarsShopPanel({
             <h3>Obsidian &amp; Volt 3D</h3>
             <p>Matte carbon squares with tournament volt-lime trim and satin Staunton pieces.</p>
             <div className="shop-card-foot">
+              {onPreviewSkin && (
+                <button type="button" className="btn-ghost-sm" onClick={() => onPreviewSkin("obsidian_volt")}>
+                  Preview
+                </button>
+              )}
               {profile.equippedChessSkin === "obsidian_volt" ? (
                 <span className="equipped-pill"><Check size={13} /> Equipped</span>
               ) : (
@@ -256,6 +265,15 @@ export function StarsShopPanel({
               <h3>{item.title}</h3>
               <p>{displayDescription(item)}</p>
               <div className="shop-card-foot">
+                {item.category === "chess_skin" && item.itemId && onPreviewSkin && (
+                  <button
+                    type="button"
+                    className="btn-ghost-sm"
+                    onClick={() => onPreviewSkin(item.itemId as ChessSkinId)}
+                  >
+                    Preview
+                  </button>
+                )}
                 {equipped ? (
                   <span className="equipped-pill"><Check size={13} /> Equipped</span>
                 ) : item.category === "feature" && owned ? (

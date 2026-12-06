@@ -13,6 +13,11 @@ import { botMeta } from '../schema.js';
 
 // After `npm run telegram:deploy`, replace this placeholder with your printed `https://app<id>.tgcloud.ai/` URL
 // or leave it if using @BotFather Main Mini App + `t.me/<bot>?startapp` links.
+// Current season id — the single source of truth, kept here (not in
+// seasons.js) so tgcloud/lib/profile.js can read it without a circular
+// import (seasons.js imports profile.js). Bump it when a new season starts.
+export const SEASON_ID = 'S1';
+
 export const MINI_APP_URL = 'https://app<your-app-id>.tgcloud.ai/';
 
 export function isMiniAppUrlConfigured() {

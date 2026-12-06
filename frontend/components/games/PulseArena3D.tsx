@@ -17,6 +17,8 @@ interface PulseArena3DProps {
   botUsername?: string;
   onProfileUpdate: (p: PlayerProfile) => void;
   onNotify: (msg: string) => void;
+  // False while another tab is active: the duel lobby poller pauses.
+  isActive?: boolean;
 }
 
 const PAD_COLORS = [
@@ -42,8 +44,18 @@ export function PulseArena3D({
   botUsername = "",
   onProfileUpdate,
   onNotify,
+  isActive = true,
 }: PulseArena3DProps) {
   const [mode, setMode] = useState<PulseMode>("sequence");
+  // Click guard: pads fire on pointerdown for latency (and for the sprint
+  // reaction timer), but keyboard/assistive activation only produces a
+  // click. A click within 500ms of a pointerdown is the same press — ignore
+  // it so one tap never registers twice.
+  const lastPointerDownRef = useRef(0);
+  const markPointerDown = () => {
+    lastPointerDownRef.current = Date.now();
+  };
+  const isClickOnly = () => Date.now() - lastPointerDownRef.current > 500;
 
   // Mode 1: Sequence Echo (Server-Verified Pattern Memory)
   const [seqRunId, setSeqRunId] = useState<string | null>(null);
@@ -468,7 +480,8 @@ export function PulseArena3D({
               <button
                 key={p.id}
                 type="button"
-                onPointerDown={() => void handlePadPress(p.id)}
+                onPointerDown={() => { markPointerDown(); void handlePadPress(p.id); }}
+                onClick={() => { if (isClickOnly()) void handlePadPress(p.id); }}
                 disabled={seqPhase !== "input"}
                 className={`seq-pad ${p.cls} ${litPad === p.id ? "is-lit" : ""}`}
               >
@@ -495,7 +508,8 @@ export function PulseArena3D({
                 <button
                   key={idx}
                   type="button"
-                  onPointerDown={() => handleTrapTileDown(idx)}
+                  onPointerDown={() => { markPointerDown(); handleTrapTileDown(idx); }}
+                  onClick={() => { if (isClickOnly()) handleTrapTileDown(idx); }}
                   className={`trap-cell ${active ? `is-${active}` : ""}`}
                 >
                   {active === "volt" ? "TAP" : active === "red" ? "STOP" : active === "gold" ? <Star size={18} fill="currentColor" aria-hidden="true" /> : ""}
@@ -522,7 +536,8 @@ export function PulseArena3D({
           </div>
           <button
             type="button"
-            onPointerDown={handleSprintPointerDown}
+            onPointerDown={() => { markPointerDown(); handleSprintPointerDown(); }}
+            onClick={() => { if (isClickOnly()) handleSprintPointerDown(); }}
             disabled={sprintPhase === "between"}
             className={`sprint-pad phase-${sprintPhase === "signal" ? "signal" : sprintPhase === "done" ? "complete" : "ready"}`}
           >
@@ -545,6 +560,7 @@ export function PulseArena3D({
       )}
 
       <OnlineDuelPanel
+        isActive={isActive}
         source={source}
         gameType="pulse"
         profile={profile}

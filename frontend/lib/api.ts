@@ -46,9 +46,22 @@ export interface LeaderboardEntry {
   chessWins: number;
   totalXp: number;
   level: number;
+  prestige?: number;
+  seasonXp?: number;
   coins: number;
   bestSequenceScore: number;
   equippedFrame: string;
+}
+
+export interface TournamentStandingEntry {
+  rank: number;
+  userId: number;
+  displayName: string;
+  equippedFrame: string;
+  points: number;
+  wins: number;
+  draws: number;
+  losses: number;
 }
 
 export interface LeaderboardResponse {
@@ -57,6 +70,111 @@ export interface LeaderboardResponse {
   xp: LeaderboardEntry[];
   coins: LeaderboardEntry[];
   sequence: LeaderboardEntry[];
+  weekly?: {
+    tournament: TournamentStandingEntry[];
+    season: LeaderboardEntry[];
+    weekId: string;
+  };
+}
+
+// Season / tournament payloads come from the server (seasonAction /
+// tournamentAction). The frontend never computes rewards, progress or
+// standings — it only renders what the server returns.
+export interface SeasonTierReward {
+  coins: number;
+  hints: number;
+  shields: number;
+  itemIds: string[];
+}
+export interface SeasonTierState {
+  tier: number;
+  xpRequired: number;
+  free: SeasonTierReward & { claimed: boolean };
+  premium: SeasonTierReward & { claimed: boolean };
+}
+export interface SeasonMissionState {
+  id: string;
+  title: string;
+  metric: string;
+  target: number;
+  rewardXp: number;
+  rewardCoins: number;
+  current: number;
+  complete: boolean;
+  claimed: boolean;
+}
+export interface SeasonAchievementState {
+  id: string;
+  title: string;
+  description: string;
+  rewardCoins: number;
+  complete: boolean;
+  claimed: boolean;
+}
+export interface SeasonStatus {
+  season: { id: string; name: string; startsAt: number; endsAt: number; active: boolean; tierXp: number; tierCount: number };
+  profile: PlayerProfile;
+  seasonXp: number;
+  tier: number;
+  seasonPass: boolean;
+  prestige: number;
+  prestigeAvailable: boolean;
+  prestigeNextXp: number;
+  daily: SeasonMissionState[];
+  weekly: SeasonMissionState[];
+  achievements: SeasonAchievementState[];
+  tiers: SeasonTierState[];
+}
+export interface TournamentStatus {
+  tournament: { tournamentId: string; weekId: string; startsAt: number; endsAt: number; ended: boolean; secondsRemaining: number };
+  standings: TournamentStandingEntry[];
+  myEntry: (TournamentStandingEntry & { rank: number | null }) | null;
+  myRank: number | null;
+  profile: PlayerProfile;
+}
+
+export async function seasonActionApi(source: ApiSource, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+  if (source === "telegram") {
+    return callTelegramServerless<Record<string, unknown>>("seasonAction", payload);
+  }
+  // Local demo: seasons are server-owned. Show the season shape with the
+  // local profile's level/XP, but claims are disabled — opening in
+  // Telegram is required to earn season rewards.
+  if (payload.action === "status" || !payload.action) {
+    const p = getLocalProfile();
+    return {
+      season: { id: "S1", name: "Season 1 — Crown Rising", startsAt: 0, endsAt: 0, active: true, tierXp: 100, tierCount: 30 },
+      profile: p,
+      seasonXp: 0,
+      tier: 0,
+      seasonPass: false,
+      prestige: p.prestige || 0,
+      prestigeAvailable: false,
+      prestigeNextXp: 5500,
+      daily: [],
+      weekly: [],
+      achievements: [],
+      tiers: [],
+    } as unknown as Record<string, unknown>;
+  }
+  throw new Error("Seasons need Telegram — open Checkmate3D in Telegram to claim season rewards.");
+}
+
+export async function tournamentActionApi(source: ApiSource, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+  if (source === "telegram") {
+    return callTelegramServerless<Record<string, unknown>>("tournamentAction", payload);
+  }
+  if (payload.action === "status" || !payload.action) {
+    const p = getLocalProfile();
+    return {
+      tournament: { tournamentId: "t_local", weekId: "local", startsAt: 0, endsAt: 0, ended: false, secondsRemaining: 0 },
+      standings: [],
+      myEntry: null,
+      myRank: null,
+      profile: p,
+    } as unknown as Record<string, unknown>;
+  }
+  throw new Error("Tournaments need Telegram — open Checkmate3D in Telegram to play.");
 }
 
 // Single source of truth for the daily emergency coin refill. The server
@@ -979,12 +1097,21 @@ export async function orbitActionApi(source: ApiSource, payload: Record<string, 
     let nextStage = currentStage;
     let bonusUnlockedItem = "";
 
-    if (won && sector && reqMult >= sector.targetMult && Number(r.wager) >= sector.minWager) {
-      stageCleared = true;
-      payout += sector.coins;
-      baseXp += sector.xp;
-      nextStage = Math.min(ORBIT_SECTORS.length + 1, currentStage + 1);
-      if (sector.unlockItem) bonusUnlockedItem = sector.unlockItem;
+    // Local demo mirrors the server's skill-based clears (see
+    // tgcloud/lib/progression.js): count qualifying cashouts in questStats.
+    const clearAt = sector ? Number(sector.clearAt ?? sector.targetMult) : 0;
+    const clearsNeeded = sector ? Number(sector.clearsNeeded || 1) : 1;
+    const questStats = { ...(current.questStats || {}) };
+    if (won && sector && reqMult >= clearAt && Number(r.wager) >= sector.minWager) {
+      const clears = Number(questStats[`orbitClears_${currentStage}`] || 0) + 1;
+      questStats[`orbitClears_${currentStage}`] = clears;
+      if (clears >= clearsNeeded) {
+        stageCleared = true;
+        payout += sector.coins;
+        baseXp += sector.xp;
+        nextStage = Math.min(ORBIT_SECTORS.length + 1, currentStage + 1);
+        if (sector.unlockItem) bonusUnlockedItem = sector.unlockItem;
+      }
     }
 
     const xpGain = withVipXp(current, baseXp);
@@ -999,6 +1126,7 @@ export async function orbitActionApi(source: ApiSource, payload: Record<string, 
       coins: current.coins + payout,
       totalXp: current.totalXp + xpGain,
       orbitStage: nextStage,
+      questStats,
       unlockedItems: Array.from(unlocked),
     });
     return {
@@ -1024,7 +1152,7 @@ export async function orbitActionApi(source: ApiSource, payload: Record<string, 
 function evalLocalMinesStage(current: PlayerProfile, mineCount: number, safeRevealed: number, wager: number) {
   const curStage = current.minesStage || 1;
   const floor = VAULT_FLOORS.find((f) => f.stage === curStage);
-  if (floor && mineCount >= floor.minMines && safeRevealed >= floor.minSafe && wager >= floor.minWager) {
+  if (floor && mineCount <= Number(floor.maxMines ?? 99) && safeRevealed >= floor.minSafe && wager >= floor.minWager) {
     return {
       stageCleared: true,
       clearedStageNumber: curStage,
@@ -1390,5 +1518,6 @@ export async function getLeaderboardApi(source: ApiSource): Promise<LeaderboardR
     xp: [...list].sort((a, b) => b.totalXp - a.totalXp),
     coins: [...list].sort((a, b) => b.coins - a.coins),
     sequence: [...list].sort((a, b) => b.bestSequenceScore - a.bestSequenceScore),
+    weekly: { tournament: [], season: [], weekId: "local" },
   };
 }
