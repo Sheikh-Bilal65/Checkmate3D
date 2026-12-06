@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { Check, Coins, Crown, Gift, Shield, Sparkles, Star } from "lucide-react";
 import {
+  DAILY_REFILL_COINS,
   claimDailyCoinsApi,
   createStarInvoiceApi,
   equipItemApi,
@@ -42,6 +43,16 @@ export function StarsShopPanel({
       : filterCat === "vip"
         ? catalog.filter((i) => i.category === "frame" || i.category === "feature")
         : catalog.filter((i) => i.category === filterCat);
+  // XP Surge was removed from the catalog server-side; never render it even
+  // if a stale server catalog still lists it.
+  const visibleCatalog = filtered.filter((i) => i.sku !== "pack_xp_surge");
+
+  // VIP is cosmetic-only: never render a bonus-XP claim for the Crown VIP
+  // frame, even if a stale server catalog description still promises one.
+  const displayDescription = (item: CatalogItem) =>
+    item.sku === "frame_crown_vip"
+      ? "Championship gold profile border and leaderboard crown flair. Cosmetic only — no XP bonus."
+      : item.description;
 
   const isOwned = (item: CatalogItem) =>
     item.category !== "consumable" && item.itemId
@@ -120,7 +131,7 @@ export function StarsShopPanel({
       const res = await claimDailyCoinsApi(source);
       onProfileUpdate(res.profile);
       if (res.alreadyClaimed) {
-        onNotify("Daily +400 Coin refill already claimed today. Play Chess, Quests, or invite a friend!");
+        onNotify(`Daily +${DAILY_REFILL_COINS} Coin refill already claimed today. Play Chess, Quests, or invite a friend!`);
       } else {
         sounds.playWin();
         onNotify(`+${res.granted} Free Arcade Coins added!`);
@@ -148,16 +159,16 @@ export function StarsShopPanel({
         <div className="boost-card">
           <div>
             <strong><Coins size={15} aria-hidden="true" /> Daily Free Coins</strong>
-            <p>{profile.dailyRefillClaimed ? "Claimed today — resets 00:00 UTC." : "Claim +400 free Arcade Coins every day."}</p>
+            <p>{profile.dailyRefillClaimed ? "Claimed today — resets 00:00 UTC." : `Claim +${DAILY_REFILL_COINS} free Arcade Coins every day.`}</p>
           </div>
           <button type="button" className="btn-primary-sm" disabled={profile.dailyRefillClaimed} onClick={handleClaimRefill}>
-            {profile.dailyRefillClaimed ? "Claimed" : "+400 Coins"}
+            {profile.dailyRefillClaimed ? "Claimed" : `+${DAILY_REFILL_COINS} Coins`}
           </button>
         </div>
         <div className="boost-card">
           <div>
             <strong><Gift size={15} aria-hidden="true" /> Invite &amp; Earn</strong>
-            <p>Both you &amp; your friend get +150 Coins + 50 XP.</p>
+            <p>Both you &amp; your friend get +100 Coins +40 XP once your friend reaches Level 2.</p>
           </div>
           <button type="button" className="btn-volt-sm" onClick={onShareReferral}>
             Invite Friend
@@ -227,7 +238,7 @@ export function StarsShopPanel({
           </article>
         )}
 
-        {filtered.map((item) => {
+        {visibleCatalog.map((item) => {
           const owned = isOwned(item);
           const equipped = isEquipped(item);
           return (
@@ -243,7 +254,7 @@ export function StarsShopPanel({
                 ) : null}
               </div>
               <h3>{item.title}</h3>
-              <p>{item.description}</p>
+              <p>{displayDescription(item)}</p>
               <div className="shop-card-foot">
                 {equipped ? (
                   <span className="equipped-pill"><Check size={13} /> Equipped</span>

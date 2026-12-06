@@ -4,10 +4,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import confetti from "canvas-confetti";
 import { Brain, ShieldAlert, Star, Target, Zap } from "lucide-react";
 import { OnlineDuelPanel } from "@/components/OnlineDuelPanel";
-import { claimDailyRunApi, pulseActionApi, type ApiSource } from "@/lib/api";
+import { arenaDuelApi, claimDailyRunApi, pulseActionApi, type ApiSource } from "@/lib/api";
 import { PULSE_STAGES } from "@/lib/progression";
 import { sounds } from "@/lib/sound";
-import type { PlayerProfile } from "@/lib/telegram";
+import type { ArcadeDuel, PlayerProfile } from "@/lib/telegram";
 
 type PulseMode = "sequence" | "trap" | "sprint";
 
@@ -26,6 +26,16 @@ const PAD_COLORS = [
   { id: 3, label: "Coral", cls: "pad-coral" },
 ];
 
+interface TrapScheduleEntry {
+  cell: number;
+  isTrap: boolean;
+  atMs: number;
+}
+
+interface SprintCue {
+  atMs: number;
+}
+
 export function PulseArena3D({
   source,
   profile,
@@ -42,19 +52,62 @@ export function PulseArena3D({
   const [litPad, setLitPad] = useState<number | null>(null);
   const [userTaps, setUserTaps] = useState<number[]>([]);
   const [seqScore, setSeqScore] = useState(0);
+  const bestSeqTapsRef = useRef<number[]>([]);
 
-  // Mode 2: Trap Matrix (25-sec speed + decoy discipline)
+  // Mode 2: Trap Matrix (server-issued schedule: 20 cells over 25s)
   const [trapActive, setTrapActive] = useState(false);
   const [trapTimeLeft, setTrapTimeLeft] = useState(25);
   const [trapScore, setTrapScore] = useState(0);
-  const [trapTarget, setTrapTarget] = useState<{ idx: number; kind: "volt" | "red" | "gold" } | null>(null);
+  const [trapElapsed, setTrapElapsed] = useState(0);
+  const [trapSchedule, setTrapSchedule] = useState<TrapScheduleEntry[]>([]);
+  const trapChallengeIdRef = useRef<string | null>(null);
+  const trapStartRef = useRef(0);
+  const trapTapsRef = useRef<Array<{ cell: number; atMs: number }>>([]);
+  const trapScoredRef = useRef<Set<number>>(new Set());
+  const trapSubmittedRef = useRef(false);
 
-  // Mode 3: Precision 5-Pulse Sprint (rAF + onPointerDown!)
+  // Mode 3: Precision 5-Pulse Sprint (server-issued cue schedule)
   const [sprintPhase, setSprintPhase] = useState<"ready" | "waiting" | "signal" | "between" | "done">("ready");
   const [sprintTimes, setSprintTimes] = useState<Array<number | null>>([]);
   const [sprintMsg, setSprintMsg] = useState("Tap to start your 5-signal daily reflex run.");
-  const cueTimeRef = useRef(0);
+  const [sprintSchedule, setSprintSchedule] = useState<SprintCue[]>([]);
+  const [sprintCueIdx, setSprintCueIdx] = useState(0);
+  const sprintChallengeIdRef = useRef<string | null>(null);
+  const sprintStartRef = useRef(0);
+  const sprintTapsRef = useRef<Array<{ atMs: number }>>([]);
   const sprintResultsRef = useRef<Array<number | null>>([]);
+  const sprintSubmittedRef = useRef(false);
+
+  // Pulse duel: scores are recorded via duelPulseTaps, never submitted.
+  const [activePulseDuel, setActivePulseDuel] = useState<ArcadeDuel | null>(null);
+
+  const submitPulseDuelTaps = useCallback(
+    async (taps: unknown, challengeId?: string, schedule?: SprintCue[]) => {
+      const duel = activePulseDuel;
+      if (!duel || duel.status === "finished") return;
+      try {
+        const res = await arenaDuelApi(source, {
+          action: "duelPulseTaps",
+          duelId: duel.duelId,
+          taps,
+          ...(challengeId ? { challengeId } : {}),
+          // Local demo only: the server re-derives the schedule from its
+          // stored challenge and ignores this field.
+          ...(source === "local" && schedule ? { schedule } : {}),
+        });
+        if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
+        if (res.duel) setActivePulseDuel(res.duel as ArcadeDuel);
+        onNotify(
+          duel.subMode === "sprint"
+            ? `Duel sprint recorded: ${Number(res.avgMs || 0) > 0 ? `${res.avgMs} ms avg` : "missed"}.`
+            : `Duel sequence recorded: score ${res.score}.`
+        );
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : "Could not record duel taps.");
+      }
+    },
+    [activePulseDuel, source, onProfileUpdate, onNotify]
+  );
 
   // Play Sequence Pattern (accelerates cleanly as sequence grows)
   const playPattern = useCallback((pattern: number[]) => {
@@ -81,6 +134,7 @@ export function PulseArena3D({
       const res = await pulseActionApi(source, { action: "startSequence" });
       setSeqRunId(String(res.runId));
       setSeqScore(0);
+      bestSeqTapsRef.current = [];
       const pattern = (res.pattern as number[]) || [0, 1, 2];
       setSeqPattern(pattern);
       playPattern(pattern);
@@ -107,10 +161,16 @@ export function PulseArena3D({
           sounds.playPulseTrap();
           setSeqPhase("lost");
           onNotify(`Pattern broken at round ${seqScore + 1}! Final score: ${seqScore}`);
+          // Duel: record the best completed round's taps (server scores
+          // leading matches; the failed round's taps count the same way).
+          if (activePulseDuel?.subMode !== "sprint") {
+            void submitPulseDuelTaps(bestSeqTapsRef.current.length ? bestSeqTapsRef.current : nextTaps);
+          }
           return;
         }
         const nextScore = Number(res.score || seqScore + 1);
         setSeqScore(nextScore);
+        bestSeqTapsRef.current = nextTaps;
         if (res.stageCleared) {
           sounds.playWin();
           void confetti({ particleCount: 70, spread: 70, origin: { y: 0.6 } });
@@ -121,6 +181,9 @@ export function PulseArena3D({
           void confetti({ particleCount: 70, spread: 70, origin: { y: 0.65 } });
           setSeqPhase("idle");
           onNotify(`Cleared all rounds! +${res.coinReward} Coins`);
+          if (activePulseDuel?.subMode !== "sprint") {
+            void submitPulseDuelTaps(nextTaps);
+          }
         } else {
           const nextPattern = (res.nextPattern as number[]) || [];
           setSeqPattern(nextPattern);
@@ -133,77 +196,114 @@ export function PulseArena3D({
     }
   };
 
-  // Trap Matrix Loop
+  // --- Trap Matrix: server-issued schedule, client taps, server scoring ---
+  const startTrap = async () => {
+    try {
+      const res = await pulseActionApi(source, { action: "startPulseChallenge", kind: "trap" });
+      const schedule = (Array.isArray(res.schedule) ? res.schedule : []) as TrapScheduleEntry[];
+      trapChallengeIdRef.current = String(res.challengeId || "");
+      trapTapsRef.current = [];
+      trapScoredRef.current = new Set();
+      trapSubmittedRef.current = false;
+      setTrapSchedule(schedule);
+      setTrapScore(0);
+      setTrapElapsed(0);
+      setTrapTimeLeft(25);
+      trapStartRef.current = performance.now();
+      setTrapActive(true);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Could not start Trap Matrix.");
+    }
+  };
+
+  // Trap clock: targets light up from the schedule; the round ends at 25s.
   useEffect(() => {
     if (!trapActive) return;
-    const spawn = () => {
-      const idx = Math.floor(Math.random() * 9);
-      const r = Math.random();
-      const kind = r < 0.16 ? "gold" : r < 0.44 ? "red" : "volt";
-      setTrapTarget({ idx, kind });
-    };
-    spawn();
-
-    const spawner = window.setInterval(spawn, 560);
-    const countdown = window.setInterval(() => {
-      setTrapTimeLeft((prev) => {
-        if (prev <= 1) {
-          setTrapActive(false);
-          setTrapTarget(null);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-
-    return () => {
-      window.clearInterval(spawner);
-      window.clearInterval(countdown);
-    };
+    const ticker = window.setInterval(() => {
+      const elapsed = performance.now() - trapStartRef.current;
+      setTrapElapsed(elapsed);
+      setTrapTimeLeft(Math.max(0, 25 - Math.floor(elapsed / 1000)));
+      if (elapsed >= 25_000) {
+        setTrapActive(false);
+      }
+    }, 100);
+    return () => window.clearInterval(ticker);
   }, [trapActive]);
 
+  const trapTarget = (() => {
+    const entry = trapSchedule.find((e) => trapElapsed >= e.atMs && trapElapsed < e.atMs + 1200);
+    if (!entry) return null;
+    return { idx: entry.cell, kind: entry.isTrap ? ("volt" as const) : ("red" as const), entryIdx: trapSchedule.indexOf(entry) };
+  })();
+
   useEffect(() => {
-    if (trapActive || trapTimeLeft !== 0 || trapScore <= 0) return;
-    pulseActionApi(source, { action: "recordPulse", trapScore })
+    if (trapActive || trapTimeLeft !== 0 || trapSubmittedRef.current) return;
+    const challengeId = trapChallengeIdRef.current;
+    if (!challengeId) return;
+    trapSubmittedRef.current = true;
+    pulseActionApi(source, { action: "submitPulse", challengeId, taps: trapTapsRef.current })
       .then((res) => {
         if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
+        const serverScore = Number(res.trapScore ?? trapScore);
+        setTrapScore(serverScore);
         const stMsg = res.stageCleared ? ` · Stage ${res.clearedStageNumber} Cleared!` : "";
-        onNotify(`Trap Matrix complete: ${trapScore} pts! +${res.coinGain ?? 10} Coins • +${res.xpGain ?? 5} XP${stMsg}`);
+        onNotify(`Trap Matrix complete: ${serverScore} pts! +${res.coinGain ?? 0} Coins • +${res.xpGain ?? 0} XP${stMsg}`);
       })
-      .catch(() => undefined);
+      .catch((err) => onNotify(err instanceof Error ? err.message : "Trap result could not be recorded."));
   }, [trapActive, trapTimeLeft, trapScore, source, onProfileUpdate, onNotify]);
 
   const handleTrapTileDown = (idx: number) => {
-    if (!trapActive || !trapTarget || trapTarget.idx !== idx) return;
-    if (trapTarget.kind === "red") {
-      sounds.playPulseTrap();
-      setTrapScore((s) => Math.max(0, s - 25));
-    } else if (trapTarget.kind === "gold") {
-      sounds.playWin();
-      setTrapScore((s) => s + 25);
-    } else {
-      sounds.playPulseHit();
-      setTrapScore((s) => s + 10);
+    if (!trapActive) return;
+    const atMs = Math.round(performance.now() - trapStartRef.current);
+    trapTapsRef.current.push({ cell: idx, atMs });
+    // Live display estimate only (server computes the real score): +5 per
+    // trap cell tapped in its window, -3 per decoy, once per entry.
+    if (trapTarget && trapTarget.idx === idx && !trapScoredRef.current.has(trapTarget.entryIdx)) {
+      trapScoredRef.current.add(trapTarget.entryIdx);
+      if (trapTarget.kind === "red") {
+        sounds.playPulseTrap();
+        setTrapScore((s) => Math.max(0, s - 3));
+      } else {
+        sounds.playPulseHit();
+        setTrapScore((s) => Math.min(100, s + 5));
+      }
     }
-    setTrapTarget(null);
   };
 
-  // Sprint 5-Signal Precision Loop (onPointerDown + rAF!)
+  // --- Sprint: cues come from the server schedule (5 cues) ---
+  const startSprint = async () => {
+    try {
+      const res = await pulseActionApi(source, { action: "startPulseChallenge", kind: "sprint" });
+      const schedule = (Array.isArray(res.schedule) ? res.schedule : []) as SprintCue[];
+      sprintChallengeIdRef.current = String(res.challengeId || "");
+      sprintTapsRef.current = [];
+      sprintResultsRef.current = [];
+      sprintSubmittedRef.current = false;
+      setSprintSchedule(schedule.length ? schedule : Array.from({ length: 5 }, (_, i) => ({ atMs: 800 + i * 1500 })));
+      setSprintTimes([]);
+      setSprintCueIdx(0);
+      sprintStartRef.current = performance.now();
+      setSprintMsg("Hold steady…");
+      setSprintPhase("waiting");
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Could not start sprint.");
+    }
+  };
+
+  // Schedule-driven cue machine: waiting -> signal at the cue's atMs ->
+  // (tap | 2000ms timeout) -> between -> next cue -> done after 5 cues.
   useEffect(() => {
-    if (mode !== "sprint") return;
+    if (mode !== "sprint" || sprintSchedule.length === 0) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let raf = 0;
 
     if (sprintPhase === "waiting") {
-      const delay = 850 + Math.random() * 1750;
+      const cueAt = sprintSchedule[sprintCueIdx]?.atMs ?? 0;
+      const waitMs = Math.max(0, cueAt - (performance.now() - sprintStartRef.current));
       timer = setTimeout(() => {
         setSprintPhase("signal");
         setSprintMsg("TAP NOW!");
         sounds.playPulseCue();
-        raf = window.requestAnimationFrame(() => {
-          cueTimeRef.current = performance.now();
-        });
-      }, delay);
+      }, waitMs);
     } else if (sprintPhase === "signal") {
       timer = setTimeout(() => {
         const next = [...sprintResultsRef.current, null];
@@ -212,24 +312,31 @@ export function PulseArena3D({
         sounds.playPulseTrap();
         setSprintMsg("Missed! Resetting…");
         setSprintPhase(next.length >= 5 ? "done" : "between");
-      }, 1700);
+      }, 2000);
     } else if (sprintPhase === "between") {
       timer = setTimeout(() => {
         setSprintMsg("Hold steady…");
+        setSprintCueIdx((i) => i + 1);
         setSprintPhase("waiting");
       }, 650);
     }
 
     return () => {
       if (timer) clearTimeout(timer);
-      if (raf) cancelAnimationFrame(raf);
     };
-  }, [mode, sprintPhase]);
+  }, [mode, sprintPhase, sprintSchedule, sprintCueIdx]);
+
+  const advanceSprintCue = (result: number | null) => {
+    const next = [...sprintResultsRef.current, result];
+    sprintResultsRef.current = next;
+    setSprintTimes(next);
+    setSprintPhase(next.length >= 5 ? "done" : "between");
+  };
 
   useEffect(() => {
-    if (sprintPhase !== "done") return;
-    const valid = sprintTimes.filter((v): v is number => v !== null);
-    const avg = valid.length ? Math.round(valid.reduce((a, b) => a + b, 0) / valid.length) : 0;
+    if (sprintPhase !== "done" || sprintSubmittedRef.current) return;
+    sprintSubmittedRef.current = true;
+    const taps = sprintTapsRef.current;
 
     if (!profile.dailyClaimed) {
       claimDailyRunApi(source)
@@ -239,43 +346,53 @@ export function PulseArena3D({
         })
         .catch(() => undefined);
     }
-    if (avg > 0) {
-      pulseActionApi(source, { action: "recordPulse", avgMs: avg, cleanSprint: valid.length === 5 })
-        .then((res) => {
-          if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
-          if (res.stageCleared) {
-            onNotify(`Pulse Stage ${res.clearedStageNumber} Cleared! +${res.coinGain} Coins • +${res.xpGain} XP`);
-          }
-        })
-        .catch(() => undefined);
+
+    // Duel sprint: taps go to duelPulseTaps with the challenge (the server
+    // validates them against its stored challenge); solo sprint goes to
+    // submitPulse. Never both — duelPulseTaps closes the challenge.
+    if (activePulseDuel && activePulseDuel.subMode === "sprint") {
+      void submitPulseDuelTaps(taps, sprintChallengeIdRef.current || undefined, sprintSchedule);
+      return;
     }
-  }, [sprintPhase, sprintTimes, profile.dailyClaimed, source, onProfileUpdate, onNotify]);
+
+    const challengeId = sprintChallengeIdRef.current;
+    if (!challengeId) return;
+    pulseActionApi(source, { action: "submitPulse", challengeId, taps })
+      .then((res) => {
+        if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
+        if (res.stageCleared) {
+          onNotify(`Pulse Stage ${res.clearedStageNumber} Cleared! +${res.coinGain} Coins • +${res.xpGain} XP`);
+        } else if (Number(res.avgMs || 0) > 0) {
+          onNotify(`Sprint complete: ${res.avgMs} ms avg • +${res.coinGain} Coins • +${res.xpGain} XP`);
+        } else {
+          onNotify("Sprint complete — no clean run recorded (missed or false start).");
+        }
+      })
+      .catch((err) => onNotify(err instanceof Error ? err.message : "Sprint result could not be recorded."));
+  }, [sprintPhase, profile.dailyClaimed, source, onProfileUpdate, onNotify, activePulseDuel, sprintSchedule, submitPulseDuelTaps]);
 
   const handleSprintPointerDown = () => {
     if (sprintPhase === "ready" || sprintPhase === "done") {
-      sprintResultsRef.current = [];
-      setSprintTimes([]);
-      setSprintMsg("Hold steady…");
-      setSprintPhase("waiting");
+      void startSprint();
       return;
     }
+    const elapsed = Math.round(performance.now() - sprintStartRef.current);
     if (sprintPhase === "waiting") {
-      const next = [...sprintResultsRef.current, null];
-      sprintResultsRef.current = next;
-      setSprintTimes(next);
+      // False start: the tap is recorded (the server fails the sprint for
+      // any tap before the first cue) and this cue counts as missed.
+      sprintTapsRef.current.push({ atMs: elapsed });
       sounds.playPulseTrap();
       setSprintMsg("Too early! False start.");
-      setSprintPhase(next.length >= 5 ? "done" : "between");
+      advanceSprintCue(null);
       return;
     }
     if (sprintPhase === "signal") {
-      const ms = Math.max(85, Math.round(performance.now() - cueTimeRef.current));
-      const next = [...sprintResultsRef.current, ms];
-      sprintResultsRef.current = next;
-      setSprintTimes(next);
+      const cueAt = sprintSchedule[sprintCueIdx]?.atMs ?? 0;
+      const ms = Math.max(0, elapsed - cueAt);
+      sprintTapsRef.current.push({ atMs: elapsed });
       sounds.playPulseHit();
       setSprintMsg(`${ms} ms!`);
-      setSprintPhase(next.length >= 5 ? "done" : "between");
+      advanceSprintCue(ms);
     }
   };
 
@@ -330,6 +447,16 @@ export function PulseArena3D({
         </button>
       </div>
 
+      {activePulseDuel && activePulseDuel.status !== "finished" && (
+        <div className="stage-mission-bar" role="status">
+          <span>
+            <Target size={14} className="text-volt" aria-hidden="true" />
+            <strong>Pulse Duel active ({activePulseDuel.subMode === "sprint" ? "Sprint" : "Sequence"}):</strong>{" "}
+            complete your run — taps are recorded automatically, no submit needed.
+          </span>
+        </div>
+      )}
+
       {mode === "sequence" && (
         <div className="pulse-card">
           <div className="pulse-meta-row">
@@ -358,7 +485,7 @@ export function PulseArena3D({
       {mode === "trap" && (
         <div className="pulse-card">
           <div className="pulse-meta-row">
-            <span>Tap Volt (+10) &amp; Gold (+25) • Avoid Red (-25)</span>
+            <span>Tap Volt (+5) • Avoid Red (-3) — server-scored</span>
             <strong>{trapTimeLeft}s • {trapScore} pts</strong>
           </div>
           <div className="trap-grid">
@@ -380,11 +507,7 @@ export function PulseArena3D({
             type="button"
             className="btn-launch-lg"
             disabled={trapActive}
-            onClick={() => {
-              setTrapScore(0);
-              setTrapTimeLeft(25);
-              setTrapActive(true);
-            }}
+            onClick={() => void startTrap()}
           >
             {trapActive ? "Wave Active…" : "Start 25s Trap Matrix"}
           </button>
@@ -426,19 +549,13 @@ export function PulseArena3D({
         gameType="pulse"
         profile={profile}
         botUsername={botUsername}
-        activePlayScore={
-          mode === "sequence" && seqScore > 0
-            ? seqScore
-            : mode === "trap" && !trapActive && trapScore > 0
-              ? trapScore
-              : sprintAvg && sprintPhase === "done"
-                ? Math.max(1, 1000 - sprintAvg)
-                : null
-        }
-        playScoreLabel={mode === "sequence" ? "Rounds" : mode === "trap" ? "Trap Pts" : "Speed Score"}
         onProfileUpdate={onProfileUpdate}
+        onActiveDuelChange={(duel) => setActivePulseDuel(duel)}
         onDuelStarted={(duel) => {
-          onNotify(`Pulse 1v1 Duel (${duel.wager} Coin stake) active! Complete your run & submit score.`);
+          setActivePulseDuel(duel);
+          // Jump to the duel's sub-mode so the run counts for the duel.
+          setMode(duel.subMode === "sprint" ? "sprint" : "sequence");
+          onNotify(`Pulse 1v1 Duel (${duel.wager} Coin stake) active! Complete your ${duel.subMode === "sprint" ? "sprint" : "sequence"} run — taps are recorded automatically.`);
         }}
         onNotify={onNotify}
       />

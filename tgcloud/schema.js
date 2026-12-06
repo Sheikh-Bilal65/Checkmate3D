@@ -24,6 +24,8 @@ export const players = table('players', {
   unlockedItems: json('unlocked_items').default(['obsidian_volt', 'solar_carbon', 'standard']),
   referredBy: integer('referred_by').notNull().default(0),
   referralRewarded: boolean('referral_rewarded').notNull().default(false),
+  referralRewardsToday: integer('referral_rewards_today').notNull().default(0),
+  referralRewardDay: text('referral_reward_day').notNull().default(''),
   lastRefillDay: text('last_refill_day').notNull().default(''),
   aiRewardsToday: integer('ai_rewards_today').notNull().default(0),
   aiRewardDay: text('ai_reward_day').notNull().default(''),
@@ -161,4 +163,74 @@ export const arcadeDuels = table('arcade_duels', {
 export const botMeta = table('bot_meta', {
   key: text('key').primaryKey(),
   value: text('value').notNull().default(''),
+});
+
+// Idempotency / anti-double-claim ledger. One row per (user, rewardKey);
+// inserts use onConflictDoNothing and the affected-row count decides payment.
+export const rewardLedger = table('reward_ledger', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userId: integer('user_id').notNull(),
+  rewardKey: text('reward_key').notNull(),
+  createdAt: integer('created_at').notNull(),
+}, (t) => ({
+  userKeyUidx: uniqueIndex('uidx_reward_ledger_user_key').on(t.userId, t.rewardKey),
+}));
+
+export const aiGames = table('ai_games', {
+  sessionId: text('session_id').primaryKey(),
+  userId: integer('user_id').notNull(),
+  botId: text('bot_id').notNull(),
+  variant: text('variant').notNull().default('standard'),
+  startFen: text('start_fen').notNull(),
+  fen: text('fen').notNull(),
+  moves: json('moves').notNull(),
+  status: text('status').notNull().default('active'), // 'active' | 'finished'
+  outcome: text('outcome').notNull().default(''), // '' | 'win' | 'loss' | 'draw' (human perspective)
+  createdAt: integer('created_at').notNull(),
+  rewarded: boolean('rewarded').notNull().default(false),
+}, (t) => ({
+  userIdx: index('idx_ai_games_user').on(t.userId, t.createdAt),
+}));
+
+export const puzzleSessions = table('puzzle_sessions', {
+  sessionId: text('session_id').primaryKey(),
+  userId: integer('user_id').notNull(),
+  puzzleId: text('puzzle_id').notNull(),
+  fen: text('fen').notNull(),
+  solutionUci: json('solution_uci').notNull(),
+  status: text('status').notNull().default('active'), // 'active' | 'completed'
+  createdAt: integer('created_at').notNull(),
+}, (t) => ({
+  userIdx: index('idx_puzzle_sessions_user').on(t.userId, t.createdAt),
+}));
+
+export const rushSessions = table('rush_sessions', {
+  sessionId: text('session_id').primaryKey(),
+  userId: integer('user_id').notNull(),
+  puzzleIds: json('puzzle_ids').notNull(),
+  index: integer('index').notNull().default(0),
+  score: integer('score').notNull().default(0),
+  status: text('status').notNull().default('active'), // 'active' | 'completed'
+  createdAt: integer('created_at').notNull(),
+  day: text('day').notNull().default(''),
+}, (t) => ({
+  userIdx: index('idx_rush_sessions_user').on(t.userId, t.createdAt),
+}));
+
+export const pulseChallenges = table('pulse_challenges', {
+  challengeId: text('challenge_id').primaryKey(),
+  userId: integer('user_id').notNull(),
+  kind: text('kind').notNull(), // 'trap' | 'sprint'
+  schedule: json('schedule').notNull(),
+  issuedAt: integer('issued_at').notNull(),
+  status: text('status').notNull().default('active'), // 'active' | 'completed'
+  createdAt: integer('created_at').notNull(),
+}, (t) => ({
+  userIdx: index('idx_pulse_challenges_user').on(t.userId, t.createdAt),
+}));
+
+export const rateLimits = table('rate_limits', {
+  key: text('key').primaryKey(),
+  count: integer('count').notNull().default(0),
+  windowStart: integer('window_start').notNull().default(0),
 });

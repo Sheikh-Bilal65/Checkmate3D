@@ -4,7 +4,6 @@ import { minesGames, players } from '../schema.js';
 import { computeMinesMultiplier, deriveMinePositions, randomHex, sha256Hex } from '../lib/fairness.js';
 import { VAULT_FLOORS } from '../lib/progression.js';
 import {
-  applyVipXpBonus,
   computeLevel,
   extractDisplayName,
   getOrCreatePlayer,
@@ -12,6 +11,27 @@ import {
   publicProfile,
   telegramUserId,
 } from '../lib/profile.js';
+
+const GAME_EXPIRY_SEC = 24 * 60 * 60;
+
+// An active board older than 24h expires: wager refunded once, payout 0.
+// The status transition (WHERE status='active') picks a single winner, so
+// only the caller that flipped the row refunds.
+async function expireStaleMinesGame(game) {
+  if (!game || game.status !== 'active') return false;
+  if (Math.floor(Date.now() / 1000) - Number(game.createdAt || 0) <= GAME_EXPIRY_SEC) return false;
+  const expired = await db.update(minesGames)
+    .set({ status: 'expired', payout: 0 })
+    .where(and(eq(minesGames.gameId, game.gameId), eq(minesGames.status, 'active')))
+    .returning()
+    .run();
+  if (!expired.rows?.length) return true; // closed concurrently; no longer active either way
+  await db.update(players)
+    .set({ coins: sql`${players.coins} + ${game.wager}` })
+    .where(eq(players.userId, game.userId))
+    .run();
+  return true;
+}
 
 function applyMinesStageReward(playerRow, mineCount, safeRevealed, wager) {
   const currentStage = Number(playerRow.minesStage || 1);
@@ -42,6 +62,7 @@ export default async function (input, ctx) {
       .get();
 
     if (!active) return { game: null };
+    if (await expireStaleMinesGame(active)) return { game: null, expired: true };
     const revealed = Array.isArray(active.revealedTiles) ? active.revealedTiles : [];
     const mult = computeMinesMultiplier(revealed.length, active.mineCount);
     return {
@@ -142,16 +163,21 @@ export default async function (input, ctx) {
     if (!game || game.status !== 'active') {
       throw new EndpointError('No active Minefield game found.', { code: 'NOT_ACTIVE' });
     }
+    if (await expireStaleMinesGame(game)) {
+      throw new EndpointError('Minefield game expired after 24h. Wager refunded.', { code: 'GAME_EXPIRED' });
+    }
 
     const mines = Array.isArray(game.minePositions) ? game.minePositions : [];
     const revealed = Array.isArray(game.revealedTiles) ? game.revealedTiles : [];
     if (revealed.includes(tile)) throw new EndpointError('Tile already revealed.');
 
     if (mines.includes(tile)) {
-      await db.update(minesGames)
+      const busted = await db.update(minesGames)
         .set({ status: 'busted', payout: 0 })
         .where(and(eq(minesGames.gameId, gameId), eq(minesGames.status, 'active')))
+        .returning()
         .run();
+      if (!busted.rows?.length) throw new EndpointError('Game already closed.', { code: 'CONFLICT' });
 
       return {
         hitMine: true,
@@ -175,12 +201,14 @@ export default async function (input, ctx) {
     if (allSafeCleared) {
       const stageReward = applyMinesStageReward(player, game.mineCount, nextRevealed.length, game.wager);
       const totalPayout = potentialPayout + stageReward.bonusCoins;
-      const xpGain = applyVipXpBonus(player, 30 + stageReward.bonusXp);
+      const xpGain = 30 + stageReward.bonusXp;
 
-      await db.update(minesGames)
+      const cleared = await db.update(minesGames)
         .set({ revealedTiles: nextRevealed, status: 'cashed_out', payout: totalPayout })
         .where(and(eq(minesGames.gameId, gameId), eq(minesGames.status, 'active')))
+        .returning()
         .run();
+      if (!cleared.rows?.length) throw new EndpointError('Game already closed.', { code: 'CONFLICT' });
 
       const updatedPlayer = await db.update(players)
         .set({
@@ -213,10 +241,12 @@ export default async function (input, ctx) {
       };
     }
 
-    await db.update(minesGames)
+    const saved = await db.update(minesGames)
       .set({ revealedTiles: nextRevealed })
       .where(and(eq(minesGames.gameId, gameId), eq(minesGames.status, 'active')))
+      .returning()
       .run();
+    if (!saved.rows?.length) throw new EndpointError('Game already closed.', { code: 'CONFLICT' });
 
     return {
       hitMine: false,
@@ -238,6 +268,9 @@ export default async function (input, ctx) {
     if (!game || game.status !== 'active') {
       throw new EndpointError('No active Minefield game to cash out.', { code: 'NOT_ACTIVE' });
     }
+    if (await expireStaleMinesGame(game)) {
+      throw new EndpointError('Minefield game expired after 24h. Wager refunded.', { code: 'GAME_EXPIRED' });
+    }
 
     const revealed = Array.isArray(game.revealedTiles) ? game.revealedTiles : [];
     if (revealed.length === 0) {
@@ -249,7 +282,7 @@ export default async function (input, ctx) {
     const payout = Math.round(game.wager * mult) + stageReward.bonusCoins;
     // Prevent 1-click XP farming: require at least 2 revealed safe gems
     const baseXp = (revealed.length >= 2 ? Math.min(20, revealed.length * 3) : 0) + stageReward.bonusXp;
-    const xpGain = applyVipXpBonus(player, baseXp);
+    const xpGain = baseXp;
 
     const cashed = await db.update(minesGames)
       .set({ status: 'cashed_out', payout })

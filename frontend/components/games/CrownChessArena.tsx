@@ -165,6 +165,22 @@ export function CrownChessArena({
   const [coachAlert, setCoachAlert] = useState("");
   const recordedGameRef = useRef(false);
 
+  // Server-recorded AI sessions (Telegram mode only). The server replays
+  // the stored transcript before paying anything, so every half-move must
+  // be reported via moveAi and the result claimed with ONLY { sessionId }.
+  // Variants / endgames / pass-and-play / Black-side games have no server
+  // bot session and are unrecorded (no reward) in Telegram mode.
+  const aiSessionIdRef = useRef<string | null>(null);
+  const [aiStarting, setAiStarting] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+
+  // Server puzzle / rush sessions (Telegram mode only).
+  const puzzleSessionIdRef = useRef<string | null>(null);
+  const puzzleCreditRef = useRef<{ xpGain: number; coinGain: number } | null>(null);
+  const rushSessionIdRef = useRef<string | null>(null);
+  const rushFinishedRef = useRef(false);
+  const [rushPuzzleInfo, setRushPuzzleInfo] = useState<{ title: string; theme: string; hint: string } | null>(null);
+
   // Endgame drill selection
   const [selectedEndgame, setSelectedEndgame] = useState<EndgameDrill>(ENDGAME_DRILLS[0]);
 
@@ -269,19 +285,28 @@ export function CrownChessArena({
     return () => window.clearInterval(t);
   }, [isActive, mode, puzzleSubMode, rushActive]);
 
-  // Finish Puzzle Rush when timer hits 0 or 3 strikes reached
+  // Finish Puzzle Rush when timer hits 0 or 3 strikes reached. The old
+  // recordPuzzleRush { score } call is deleted server-side: in Telegram
+  // mode the server pays only when its 10-puzzle rush is fully answered
+  // (via answerRush), so an early timer/strike end earns nothing extra.
+  // In local demo mode the accumulated answers are finalized here.
   const rushSubmittedRef = useRef(false);
   useEffect(() => {
     if (puzzleSubMode !== "rush" || rushActive || rushSubmittedRef.current) return;
     if (rushSecLeft === 0 || rushStrikes >= 3) {
       rushSubmittedRef.current = true;
-      chessActionApi(source, { action: "recordPuzzleRush", score: rushScore })
-        .then((res) => {
-          if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
-          sounds.playWin();
-          onNotify(`Puzzle Rush ended! Score ${rushScore} • +${res.xpGain} XP • +${res.coinGain} Coins`);
-        })
-        .catch(() => undefined);
+      if (rushFinishedRef.current) return; // Server rush already completed & paid via answerRush.
+      if (source === "local" && rushSessionIdRef.current) {
+        chessActionApi(source, { action: "answerRush", sessionId: rushSessionIdRef.current, finish: true })
+          .then((res) => {
+            if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
+            sounds.playWin();
+            onNotify(`Puzzle Rush ended! Score ${rushScore} • +${res.xpGain} XP • +${res.coinGain} Coins`);
+          })
+          .catch(() => undefined);
+      } else if (source === "telegram") {
+        onNotify(`Puzzle Rush ended early — score ${rushScore}. Finish all 10 rush puzzles to earn the rush reward.`);
+      }
     }
   }, [puzzleSubMode, rushActive, rushSecLeft, rushStrikes, rushScore, source, onProfileUpdate, onNotify]);
 
@@ -407,7 +432,13 @@ export function CrownChessArena({
     return () => window.clearInterval(interval);
   }, [isActive, mode, timePreset, gameResult, fen, moveLog.length]);
 
-  // Record finished AI / Variant / Endgame completion reward
+  // Record finished AI / Variant / Endgame completion reward. In Telegram
+  // mode the result is claimed with ONLY { sessionId }: the server replays
+  // its stored move transcript and credits via a ledger (first-clear only
+  // for the next ladder bot, under the 8/day cap). Games without a server
+  // session (variants, endgames, pass-and-play, Black-side) earn nothing
+  // server-side. In local demo mode the outcome is passed to the local
+  // branch, which only touches localStorage (demo-only, never synced).
   useEffect(() => {
     if (!isLocalArenaMode || !gameResult || recordedGameRef.current || localPassAndPlay) return;
     recordedGameRef.current = true;
@@ -422,24 +453,57 @@ export function CrownChessArena({
       sounds.playLoss();
     }
 
-    chessActionApi(source, {
-      action: "recordAiResult",
-      outcome,
-      moveCount: moveLog.length,
-      botId: mode === "play" ? selectedBot.id : mode === "endgames" ? selectedEndgame.id : `var_${variant}`,
-      variant: effectiveVariant,
-    })
-      .then((res) => {
-        if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
-        if (Number(res.coinGain) > 0 || Number(res.xpGain) > 0) {
-          const chestNote = res.firstClearBot ? " · First Clear Chest!" : "";
-          setAiRewardBanner(`+${res.xpGain} XP • +${res.coinGain} Coins${chestNote}`);
-        } else if (res.antiFarmNote) {
-          setAiRewardBanner(String(res.antiFarmNote));
+    const claimReward = async () => {
+      const sessionId = aiSessionIdRef.current;
+      if (source === "telegram") {
+        if (!sessionId) return; // Unrecorded game: no server session, no reward.
+        try {
+          const res = await chessActionApi(source, { action: "recordAiResult", sessionId });
+          if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
+          if (Number(res.coinGain) > 0 || Number(res.xpGain) > 0) {
+            const chestNote = res.firstClearBot ? " · First Clear Chest!" : "";
+            setAiRewardBanner(`+${res.xpGain} XP • +${res.coinGain} Coins${chestNote}`);
+          }
+        } catch (err) {
+          // Timeout/resignation losses can leave the server session still
+          // active; resign it server-side, then claim once. Any other
+          // failure means the result stays unrecorded — never invent one.
+          if (outcome === "loss") {
+            try {
+              await chessActionApi(source, { action: "resignAi", sessionId });
+              const res = await chessActionApi(source, { action: "recordAiResult", sessionId });
+              if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
+              if (Number(res.coinGain) > 0 || Number(res.xpGain) > 0) {
+                setAiRewardBanner(`+${res.xpGain} XP • +${res.coinGain} Coins`);
+              }
+            } catch {
+              onNotify(err instanceof Error ? err.message : "AI result could not be recorded.");
+            }
+          } else {
+            onNotify(err instanceof Error ? err.message : "AI result could not be recorded.");
+          }
         }
+        return;
+      }
+
+      chessActionApi(source, {
+        action: "recordAiResult",
+        outcome,
+        moveCount: moveLog.length,
+        botId: mode === "play" ? selectedBot.id : mode === "endgames" ? selectedEndgame.id : `var_${variant}`,
+        variant: effectiveVariant,
       })
-      .catch(() => undefined);
-  }, [isLocalArenaMode, gameResult, localPassAndPlay, playerColor, source, mode, selectedBot.id, selectedEndgame.id, variant, effectiveVariant, moveLog.length, onProfileUpdate]);
+        .then((res) => {
+          if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
+          if (Number(res.coinGain) > 0 || Number(res.xpGain) > 0) {
+            const chestNote = res.firstClearBot ? " · First Clear Chest!" : "";
+            setAiRewardBanner(`+${res.xpGain} XP • +${res.coinGain} Coins${chestNote}`);
+          }
+        })
+        .catch(() => undefined);
+    };
+    void claimReward();
+  }, [isLocalArenaMode, gameResult, localPassAndPlay, playerColor, source, mode, selectedBot.id, selectedEndgame.id, variant, effectiveVariant, moveLog.length, onProfileUpdate, onNotify]);
 
   const playSoundFromResult = (san: string, captured: boolean, inCheck: boolean, v: ChessVariant) => {
     if (v === "atomic" && captured) sounds.playMineBlast();
@@ -450,9 +514,71 @@ export function CrownChessArena({
     else sounds.playChessMove();
   };
 
+  // Report one half-move to the server transcript (Telegram mode). Reports
+  // are serialized through a promise chain so a bot reply can never be
+  // recorded before the human move that precedes it. Returns false — and
+  // blocks further play via aiError — when the move could not be recorded,
+  // so the game never continues unrecorded. Games without a server session
+  // (variants / endgames / Black-side / pass-and-play) report nothing.
+  const aiReportChainRef = useRef(Promise.resolve());
+  const reportAiMove = useCallback(
+    async (move: { from: Square; to: Square; promotion?: PieceSymbol }): Promise<boolean> => {
+      const run = aiReportChainRef.current.then(async () => {
+        if (source !== "telegram") return true;
+        const sessionId = aiSessionIdRef.current;
+        if (!sessionId) return true;
+        try {
+          const res = await chessActionApi(source, { action: "moveAi", sessionId, move });
+          if (res.isGameOver) {
+            const w = String(res.winner || "");
+            if (w === "w" || w === "b" || w === "draw") {
+              setGameResult({ winner: w, reason: String(res.endReason || "checkmate") });
+            }
+          }
+          return true;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "AI move could not be recorded by the server.";
+          setAiError(msg);
+          onNotify(msg);
+          return false;
+        }
+      });
+      aiReportChainRef.current = run.then(
+        () => undefined,
+        () => undefined
+      );
+      return run;
+    },
+    [source, onNotify]
+  );
+
+  // Start a server-recorded AI session for a bot-ladder game (Telegram
+  // mode). On failure the game is blocked (aiError) instead of playing an
+  // unrecorded game.
+  const beginAiSession = useCallback(
+    (botId: string, targetVariant: ChessVariant) => {
+      if (source !== "telegram") return;
+      aiSessionIdRef.current = null;
+      setAiError(null);
+      setAiStarting(true);
+      chessActionApi(source, { action: "startAiGame", botId, variant: targetVariant })
+        .then((res) => {
+          aiSessionIdRef.current = String(res.sessionId || "");
+          setAiStarting(false);
+        })
+        .catch((err) => {
+          setAiStarting(false);
+          const msg = err instanceof Error ? err.message : "Could not start a recorded AI game.";
+          setAiError(msg);
+          onNotify(msg);
+        });
+    },
+    [source, onNotify]
+  );
+
   // AI Bot Move Trigger
   useEffect(() => {
-    if (!isActive || !isLocalArenaMode || localPassAndPlay || gameResult || reviewIdx !== null) {
+    if (!isActive || !isLocalArenaMode || localPassAndPlay || gameResult || reviewIdx !== null || aiError) {
       setThinking(false);
       return;
     }
@@ -477,6 +603,15 @@ export function CrownChessArena({
         const histFens = [initialBoardFen, ...moveLog.map((m) => m.fenAfter)];
         const applied = applyVariantMove(fen, { from, to, promotion: promo }, effectiveVariant, checks, histFens);
         if (applied.ok) {
+          // Record the bot half-move server-side before continuing; a
+          // failed report blocks the game (aiError) instead of playing on
+          // unrecorded.
+          const recorded = await reportAiMove({ from, to, promotion: promo });
+          if (cancelled) return;
+          if (!recorded) {
+            setThinking(false);
+            return;
+          }
           playSoundFromResult(applied.san, applied.captured, applied.inCheck, effectiveVariant);
           setFen(applied.fen);
           setChecks({ whiteChecks: applied.whiteChecks, blackChecks: applied.blackChecks });
@@ -524,7 +659,26 @@ export function CrownChessArena({
     moveLog,
     timePreset,
     runEngine,
+    aiError,
+    reportAiMove,
   ]);
+
+  // Resign a bot-ladder game: in Telegram mode the session is resigned
+  // server-side first, then the local result is set so the record effect
+  // can claim it with ONLY { sessionId }.
+  const handleAiResign = async () => {
+    if (gameResult || !isLocalArenaMode || localPassAndPlay) return;
+    const sessionId = aiSessionIdRef.current;
+    if (source === "telegram" && sessionId) {
+      try {
+        await chessActionApi(source, { action: "resignAi", sessionId });
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : "Could not resign the recorded game.");
+        return;
+      }
+    }
+    setGameResult({ winner: playerColor === "w" ? "b" : "w", reason: "resignation" });
+  };
 
   const startBoard = (opts: {
     targetMode?: ChessMode;
@@ -535,8 +689,13 @@ export function CrownChessArena({
   } = {}) => {
     const nextVariant = opts.v ?? (opts.targetMode === "variants" ? variant : "standard");
     const nextSide = opts.side ?? playerColor;
+    const nextPassPlay = opts.resetPassPlay !== undefined ? opts.resetPassPlay : localPassAndPlay;
+    const nextMode = opts.targetMode ?? mode;
     const startFen = opts.customFen ?? initialFenForVariant(nextVariant);
     recordedGameRef.current = false;
+    aiSessionIdRef.current = null;
+    setAiError(null);
+    setAiStarting(false);
     setInitialBoardFen(startFen);
     setFen(startFen);
     setPlayerColor(nextSide);
@@ -554,9 +713,29 @@ export function CrownChessArena({
     setWhiteMs(TIME_PRESETS[timePreset].ms);
     setBlackMs(TIME_PRESETS[timePreset].ms);
     if (opts.resetPassPlay !== undefined) setLocalPassAndPlay(opts.resetPassPlay);
+    if (source === "telegram" && nextMode === "play" && !nextPassPlay && nextSide === "w") {
+      beginAiSession(selectedBot.id, nextVariant);
+    } else if (source === "telegram" && nextMode === "play" && !nextPassPlay && nextSide === "b") {
+      // The server records the human as White; a Black-side bot game has no
+      // session and earns no AI reward.
+      onNotify("Playing Black vs the bot is unrecorded — AI rewards require playing White.");
+    }
   };
 
+  // Start a recorded AI session for the initial bot game (startBoard is
+  // otherwise only called from UI handlers).
+  const initialAiSessionRef = useRef(false);
+  useEffect(() => {
+    if (initialAiSessionRef.current || initialMatchId || mode !== "play") return;
+    initialAiSessionRef.current = true;
+    startBoard({ targetMode: "play", v: "standard", side: "w", resetPassPlay: false });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const undoTurn = () => {
+    // Never undo after the game is over: it would clear the recorded
+    // result and re-arm the reward.
+    if (gameResult) return;
     if (thinking || moveLog.length === 0 || !isLocalArenaMode) return;
     const sliceCount = localPassAndPlay ? 1 : parseBoardFromFen(fen).turn === playerColor && moveLog.length >= 2 ? 2 : 1;
     const trimmed = moveLog.slice(0, moveLog.length - sliceCount);
@@ -573,7 +752,7 @@ export function CrownChessArena({
     setHintMove(null);
   };
 
-  const selectPuzzle = useCallback((idx: number, autoHint = false) => {
+  const selectPuzzle = useCallback((idx: number, autoHint = false, opts: { forRush?: boolean } = {}) => {
     const safeIdx = ((idx % CHESS_PUZZLES.length) + CHESS_PUZZLES.length) % CHESS_PUZZLES.length;
     const p = CHESS_PUZZLES[safeIdx];
     setPuzzleIdx(safeIdx);
@@ -585,17 +764,61 @@ export function CrownChessArena({
     setLegalTargets([]);
     setHintMove(null);
     setFlipped(parseBoardFromFen(p.fen).turn === "b");
-  }, []);
+    puzzleSessionIdRef.current = null;
+    puzzleCreditRef.current = null;
+    // Telegram tactics mode: open a server puzzle session and play from
+    // the returned FEN; the solution never leaves the server and credit
+    // comes only from solvePuzzle. Rush puzzles come from startRush, so no
+    // startPuzzle call there.
+    if (source === "telegram" && !opts.forRush) {
+      chessActionApi(source, { action: "startPuzzle", puzzleId: p.id })
+        .then((res) => {
+          puzzleSessionIdRef.current = String(res.sessionId || "");
+          if (typeof res.fen === "string" && res.fen) setPuzzleFen(res.fen);
+        })
+        .catch((err) => {
+          onNotify(err instanceof Error ? err.message : "Could not start a recorded puzzle.");
+        });
+    }
+  }, [source, onNotify]);
 
-  const startPuzzleRush = () => {
+  const startPuzzleRush = async () => {
     rushSubmittedRef.current = false;
+    rushFinishedRef.current = false;
     setPuzzleSubMode("rush");
     setRushScore(0);
     setRushStrikes(0);
     setRushSecLeft(180);
     setRushActive(true);
     setPuzzleStreak(0);
-    selectPuzzle(0);
+    setRushPuzzleInfo(null);
+    if (source === "telegram") {
+      try {
+        const res = await chessActionApi(source, { action: "startRush" });
+        rushSessionIdRef.current = String(res.sessionId || "");
+        const first = res.puzzle as { puzzleId?: string; fen?: string; title?: string; theme?: string; hint?: string } | null;
+        if (first?.fen) {
+          const localIdx = CHESS_PUZZLES.findIndex((p) => p.id === first.puzzleId);
+          if (localIdx >= 0) setPuzzleIdx(localIdx);
+          setPuzzleFen(first.fen);
+          setRushPuzzleInfo({ title: first.title || "", theme: first.theme || "", hint: first.hint || "" });
+          setFlipped(parseBoardFromFen(first.fen).turn === "b");
+        }
+        setPuzzleStep(0);
+        setPuzzleStatus("solving");
+      } catch (err) {
+        setRushActive(false);
+        onNotify(err instanceof Error ? err.message : "Could not start Puzzle Rush.");
+      }
+      return;
+    }
+    try {
+      const res = await chessActionApi(source, { action: "startRush" });
+      rushSessionIdRef.current = String(res.sessionId || "");
+    } catch {
+      rushSessionIdRef.current = null;
+    }
+    selectPuzzle(0, false, { forRush: true });
   };
 
   const executePlayerMove = useCallback(
@@ -629,6 +852,11 @@ export function CrownChessArena({
           blackChecks: applied.blackChecks,
         };
         setMoveLog((prev) => [...prev, nextEntry]);
+
+        // Record the human half-move server-side; a failed report blocks
+        // further play (aiError) instead of continuing unrecorded.
+        const recorded = await reportAiMove({ from, to, promotion });
+        if (!recorded) return;
 
         if (applied.isGameOver && applied.winner) {
           setGameResult({ winner: applied.winner, reason: applied.endReason });
@@ -698,24 +926,154 @@ export function CrownChessArena({
       }
 
       if (mode === "puzzles" && puzzleStatus === "solving") {
-        const expectedUci = currentPuzzle.solutionUci[puzzleStep];
         const attemptedUci = `${from}${to}${promotion ?? ""}`;
-        if (attemptedUci !== expectedUci) {
-          sounds.playPulseTrap();
-          if (puzzleSubMode === "rush" && rushActive) {
+
+        // --- Puzzle Rush (server-driven in Telegram mode) ---
+        if (puzzleSubMode === "rush" && rushActive) {
+          if (source === "telegram") {
+            const sessionId = rushSessionIdRef.current;
+            if (!sessionId) {
+              onNotify("Puzzle Rush session is unavailable — restart the rush.");
+              return;
+            }
+            try {
+              const r = await chessActionApi(source, { action: "answerRush", sessionId, move: attemptedUci });
+              const correct = Boolean(r.correct);
+              const nextFen = typeof r.nextFen === "string" ? r.nextFen : null;
+              const nextPuzzle = r.nextPuzzle as { puzzleId?: string; fen?: string; title?: string; theme?: string; hint?: string } | null;
+              if (correct) {
+                const appliedRush = applyVariantMove(puzzleFen, { from, to, promotion }, "standard", { whiteChecks: 0, blackChecks: 0 });
+                if (appliedRush.ok) {
+                  playSoundFromResult(appliedRush.san, appliedRush.captured, appliedRush.inCheck, "standard");
+                  setPuzzleFen(appliedRush.fen);
+                }
+                setRushScore(Number(r.score ?? rushScore + 1));
+                setPuzzleStreak((s) => s + 1);
+                sounds.playWin();
+              } else {
+                sounds.playPulseTrap();
+                const nextStrikes = rushStrikes + 1;
+                setRushStrikes(nextStrikes);
+                setPuzzleStreak(0);
+                if (nextStrikes >= 3) {
+                  setRushActive(false);
+                  return;
+                }
+              }
+              if (r.finished) {
+                rushFinishedRef.current = true;
+                setRushActive(false);
+                if (r.profile) onProfileUpdate(r.profile as PlayerProfile);
+                sounds.playWin();
+                onNotify(`Puzzle Rush complete! Score ${r.score} • +${r.xpGain} XP • +${r.coinGain} Coins`);
+                return;
+              }
+              window.setTimeout(() => {
+                if (nextFen) {
+                  const localIdx = CHESS_PUZZLES.findIndex((p) => p.id === nextPuzzle?.puzzleId);
+                  if (localIdx >= 0) setPuzzleIdx(localIdx);
+                  setPuzzleFen(nextFen);
+                  setRushPuzzleInfo(nextPuzzle ? { title: nextPuzzle.title || "", theme: nextPuzzle.theme || "", hint: nextPuzzle.hint || "" } : null);
+                  setPuzzleStep(0);
+                  setPuzzleStatus("solving");
+                  setFlipped(parseBoardFromFen(nextFen).turn === "b");
+                }
+              }, correct ? 240 : 0);
+            } catch (err) {
+              onNotify(err instanceof Error ? err.message : "Rush answer was rejected.");
+            }
+            return;
+          }
+          // Local demo rush: local solution check drives the UI; each
+          // finished/failed puzzle is recorded via the local answerRush
+          // branch (demo-only, never synced).
+          const expectedRushUci = currentPuzzle.solutionUci[puzzleStep];
+          if (attemptedUci !== expectedRushUci) {
+            sounds.playPulseTrap();
+            if (rushSessionIdRef.current) {
+              void chessActionApi(source, { action: "answerRush", sessionId: rushSessionIdRef.current, move: attemptedUci, correct: false }).catch(() => undefined);
+            }
             const nextStrikes = rushStrikes + 1;
             setRushStrikes(nextStrikes);
             setPuzzleStreak(0);
             if (nextStrikes >= 3) {
               setRushActive(false);
             } else {
-              selectPuzzle(puzzleIdx + 1);
+              selectPuzzle(puzzleIdx + 1, false, { forRush: true });
             }
             return;
           }
+          const appliedRushLocal = applyVariantMove(puzzleFen, { from, to, promotion }, "standard", { whiteChecks: 0, blackChecks: 0 });
+          if (!appliedRushLocal.ok) return;
+          playSoundFromResult(appliedRushLocal.san, appliedRushLocal.captured, appliedRushLocal.inCheck, "standard");
+          if (puzzleStep + 1 >= currentPuzzle.solutionUci.length) {
+            setPuzzleFen(appliedRushLocal.fen);
+            setPuzzleStep(puzzleStep + 1);
+            setPuzzleStreak((s) => s + 1);
+            sounds.playWin();
+            if (rushSessionIdRef.current) {
+              chessActionApi(source, { action: "answerRush", sessionId: rushSessionIdRef.current, move: attemptedUci, correct: true })
+                .then((r) => setRushScore(Number(r.score ?? rushScore + 1)))
+                .catch(() => setRushScore((s) => s + 1));
+            } else {
+              setRushScore((s) => s + 1);
+            }
+            window.setTimeout(() => selectPuzzle(puzzleIdx + 1, false, { forRush: true }), 240);
+            return;
+          }
+          setPuzzleFen(appliedRushLocal.fen);
+          setPuzzleStep(puzzleStep + 1);
+          const rushReplyUci = currentPuzzle.solutionUci[puzzleStep + 1];
+          window.setTimeout(() => {
+            const reply = applyVariantMove(
+              appliedRushLocal.fen,
+              {
+                from: rushReplyUci.slice(0, 2),
+                to: rushReplyUci.slice(2, 4),
+                promotion: rushReplyUci[4] as PieceSymbol | undefined,
+              },
+              "standard",
+              { whiteChecks: 0, blackChecks: 0 }
+            );
+            if (reply.ok) {
+              playSoundFromResult(reply.san, reply.captured, reply.inCheck, "standard");
+              setPuzzleFen(reply.fen);
+              setPuzzleStep(puzzleStep + 2);
+            }
+          }, 280);
+          return;
+        }
+
+        // --- Daily & Tactics ---
+        const expectedUci = currentPuzzle.solutionUci[puzzleStep];
+        if (attemptedUci !== expectedUci) {
+          sounds.playPulseTrap();
           setPuzzleStatus("wrong");
           setPuzzleStreak(0);
           return;
+        }
+
+        // The server only checks the key move (solutionUci[0]) and credits
+        // the solve from its own copy of the solution. Ask it on the key
+        // move; the local solution check above is UI feedback only and the
+        // reward comes from the server response. (Server note: multi-move
+        // puzzles are credited on the key move; the forced replies are
+        // played out locally for the animation only.)
+        if (source === "telegram" && puzzleStep === 0 && puzzleSessionIdRef.current) {
+          try {
+            const r = await chessActionApi(source, { action: "solvePuzzle", sessionId: puzzleSessionIdRef.current, move: attemptedUci });
+            if (!r.correct) {
+              sounds.playPulseTrap();
+              setPuzzleStatus("wrong");
+              setPuzzleStreak(0);
+              return;
+            }
+            if (r.profile) onProfileUpdate(r.profile as PlayerProfile);
+            puzzleCreditRef.current = { xpGain: Number(r.xpGain || 0), coinGain: Number(r.coinGain || 0) };
+          } catch (err) {
+            onNotify(err instanceof Error ? err.message : "Puzzle could not be verified by the server.");
+            return;
+          }
         }
 
         const res = applyVariantMove(puzzleFen, { from, to, promotion }, "standard", { whiteChecks: 0, blackChecks: 0 });
@@ -729,20 +1087,23 @@ export function CrownChessArena({
           setPuzzleStreak((s) => s + 1);
           sounds.playWin();
 
-          if (puzzleSubMode === "rush" && rushActive) {
-            setRushScore((s) => s + 1);
-            window.setTimeout(() => selectPuzzle(puzzleIdx + 1), 240);
-            return;
-          }
-
           setPuzzleStatus("solved");
           void confetti({ particleCount: 60, spread: 60, origin: { y: 0.65 }, colors: ["#a4eb67", "#f0c44d"] });
-          chessActionApi(source, { action: "solvePuzzle", puzzleId: currentPuzzle.id })
-            .then((r) => {
-              if (r.profile) onProfileUpdate(r.profile as PlayerProfile);
-              onNotify(`Puzzle solved! +${r.xpGain} XP • +${r.coinGain} Coins`);
-            })
-            .catch(() => undefined);
+          if (source === "telegram") {
+            const credit = puzzleCreditRef.current;
+            if (credit) {
+              onNotify(`Puzzle solved! +${credit.xpGain} XP • +${credit.coinGain} Coins`);
+            } else {
+              onNotify("Puzzle solved! (No server session — no reward was recorded.)");
+            }
+          } else {
+            chessActionApi(source, { action: "solvePuzzle", sessionId: puzzleSessionIdRef.current || undefined, puzzleId: currentPuzzle.id })
+              .then((r) => {
+                if (r.profile) onProfileUpdate(r.profile as PlayerProfile);
+                onNotify(`Puzzle solved! +${r.xpGain} XP • +${r.coinGain} Coins`);
+              })
+              .catch(() => undefined);
+          }
           return;
         }
 
@@ -793,16 +1154,21 @@ export function CrownChessArena({
       puzzleSubMode,
       rushActive,
       rushStrikes,
+      rushScore,
       selectPuzzle,
       puzzleIdx,
       puzzleFen,
       onProfileUpdate,
+      reportAiMove,
     ]
   );
 
   const canMoveSide = useMemo(() => {
     if (isLocalArenaMode) {
-      if (thinking || gameResult || reviewIdx !== null) return null;
+      if (thinking || gameResult || reviewIdx !== null || aiError) return null;
+      // While a recorded AI session is still starting, no moves yet: the
+      // first move must be recorded, so it must wait for the session.
+      if (source === "telegram" && mode === "play" && !localPassAndPlay && playerColor === "w" && aiStarting) return null;
       if (localPassAndPlay) return activeTurn;
       return activeTurn === playerColor ? playerColor : null;
     }
@@ -819,7 +1185,7 @@ export function CrownChessArena({
       return puzzleStatus === "solving" ? activeTurn : null;
     }
     return null;
-  }, [isLocalArenaMode, thinking, gameResult, reviewIdx, localPassAndPlay, activeTurn, playerColor, mode, activePvp, pvpBusy, source, profile.userId, puzzleSubMode, rushActive, puzzleStatus]);
+  }, [isLocalArenaMode, thinking, gameResult, reviewIdx, localPassAndPlay, activeTurn, playerColor, mode, activePvp, pvpBusy, source, profile.userId, puzzleSubMode, rushActive, puzzleStatus, aiError, aiStarting]);
 
   const handleSquareClick = useCallback(
     (square: Square) => {
@@ -1165,6 +1531,11 @@ export function CrownChessArena({
             <button type="button" className="btn-ghost-sm" onClick={undoTurn} disabled={thinking || moveLog.length === 0}>
               <Undo2 size={14} aria-hidden="true" />
             </button>
+            {!localPassAndPlay && moveLog.length > 0 && !gameResult && (
+              <button type="button" className="btn-ghost-sm" onClick={() => void handleAiResign()} disabled={thinking}>
+                Resign
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -1236,6 +1607,9 @@ export function CrownChessArena({
 
           {puzzleSubMode === "rush" ? (
             <div className="chess-action-pills">
+              <div className="puzzle-meta">
+                <strong>{rushPuzzleInfo?.title || currentPuzzle.title}</strong>
+              </div>
               <span className="mult-pill"><Flame size={13} /> {rushScore}</span>
               <span className="streak-chip">{formatClock(rushSecLeft * 1000)}</span>
               <span className="rush-hearts" aria-label={`${3 - rushStrikes} lives remaining`}>
@@ -1450,6 +1824,17 @@ export function CrownChessArena({
         <div className="coach-alert-bar" role="status">
           <Crown size={14} aria-hidden="true" />
           <span>{coachAlert}</span>
+        </div>
+      )}
+
+      {/* Recorded-game error: the AI session could not start / a move could
+          not be recorded, so play is blocked rather than unrecorded. */}
+      {aiError && (
+        <div className="coach-alert-bar" role="alert">
+          <span>Recorded game unavailable: {aiError}</span>
+          <button type="button" className="btn-primary-sm" onClick={() => startBoard({ targetMode: "play", v: "standard", side: "w", resetPassPlay: false })}>
+            Retry
+          </button>
         </div>
       )}
 

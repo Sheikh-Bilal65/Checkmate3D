@@ -5,10 +5,10 @@ import * as THREE from "three";
 import confetti from "canvas-confetti";
 import { Flame, Rocket, ShieldCheck, Sparkles, Target } from "lucide-react";
 import { OnlineDuelPanel } from "@/components/OnlineDuelPanel";
-import { orbitActionApi, type ApiSource } from "@/lib/api";
+import { arenaDuelApi, orbitActionApi, type ApiSource } from "@/lib/api";
 import { ORBIT_SECTORS } from "@/lib/progression";
 import { sounds } from "@/lib/sound";
-import type { PlayerProfile } from "@/lib/telegram";
+import type { ArcadeDuel, PlayerProfile } from "@/lib/telegram";
 
 export interface OrbitProof {
   roundId: string;
@@ -64,6 +64,16 @@ export function OrbitCrash3D({
   const autoCashoutRef = useRef(autoCashout);
   const isActiveRef = useRef(isActive);
   const skinRef = useRef(profile.equippedRocketSkin);
+
+  // Orbit duel: the flight is recorded via duelOrbitProbe (crash check)
+  // and duelOrbitCashout. The crash point lives server-side only — the
+  // client never reads it. Solo mode below is unchanged.
+  const [activeDuel, setActiveDuel] = useState<ArcadeDuel | null>(null);
+  const [duelFlight, setDuelFlight] = useState(false);
+  const activeDuelRef = useRef<ArcadeDuel | null>(null);
+  const duelFlightRef = useRef(false);
+  activeDuelRef.current = activeDuel;
+  duelFlightRef.current = duelFlight;
 
   phaseRef.current = phase;
   autoCashoutRef.current = autoCashout;
@@ -312,8 +322,43 @@ export function OrbitCrash3D({
 
   const settleCashout = useCallback(async (atMultiplier: number) => {
     const rId = activeRoundRef.current;
-    if (!rId || settlingRef.current || phaseRef.current !== "flying") return;
+    if (settlingRef.current || phaseRef.current !== "flying") return;
     settlingRef.current = true;
+
+    // Duel flight: cash out through the server-recorded duel action. The
+    // server compares against its stored crash point; cashing out past it
+    // scores 0.
+    const duel = duelFlightRef.current ? activeDuelRef.current : null;
+    if (duel) {
+      try {
+        const res = await arenaDuelApi(source, { action: "duelOrbitCashout", duelId: duel.duelId, cashoutMultiplier: atMultiplier });
+        if (res.duel) setActiveDuel(res.duel as ArcadeDuel);
+        const score = Number(res.score || 0);
+        setDuelFlight(false);
+        if (res.crashed || score === 0) {
+          setPhase("crashed");
+          setMultiplier(atMultiplier);
+          setResultBanner(`Crashed — cashed out past the crash point, duel score 0`);
+          sounds.playMineBlast();
+        } else {
+          setPhase("cashed");
+          setMultiplier(atMultiplier);
+          setResultBanner(`Cashed out at ${atMultiplier.toFixed(2)}x • Duel score ${score.toFixed(2)}x`);
+          sounds.playWin();
+          void confetti({ particleCount: 65, spread: 70, origin: { y: 0.6 }, colors: ["#a4eb67", "#f0c44d"] });
+        }
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : "Duel cashout failed.");
+      } finally {
+        settlingRef.current = false;
+      }
+      return;
+    }
+
+    if (!rId) {
+      settlingRef.current = false;
+      return;
+    }
     try {
       const res = await orbitActionApi(source, {
         action: "settle",
@@ -386,33 +431,51 @@ export function OrbitCrash3D({
       }
 
       // Probe server periodically without ever disclosing crashMultiplier prematurely
-      if (now - lastProbeAt > 520 && activeRoundRef.current && !settlingRef.current) {
+      if (now - lastProbeAt > 520 && !settlingRef.current) {
         lastProbeAt = now;
-        const rId = activeRoundRef.current;
-        orbitActionApi(source, { action: "probe", roundId: rId, currentMultiplier: curMult })
-          .then((res) => {
-            if (res.crashed && activeRoundRef.current === rId && phaseRef.current === "flying") {
-              activeRoundRef.current = null;
-              const crashPoint = Number(res.crashMultiplier || curMult);
-              if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
-              setRecentCrashPoints((prev) => [crashPoint, ...prev].slice(0, 8));
-              setCurrentProof({
-                roundId: rId,
-                serverSeedHash: String(res.serverSeedHash || ""),
-                serverSeed: String(res.serverSeed || ""),
-                clientSeed: String(res.clientSeed || clientSeed),
-                nonce: Number(res.nonce || 0),
-                crashMultiplier: crashPoint,
-                won: false,
-                payout: 0,
-              });
-              setPhase("crashed");
-              setMultiplier(crashPoint);
-              setResultBanner(`Crashed at ${crashPoint.toFixed(2)}x`);
-              sounds.playMineBlast();
-            }
-          })
-          .catch(() => undefined);
+        const duel = duelFlightRef.current ? activeDuelRef.current : null;
+        if (duel) {
+          // Duel flight: the server checks the live multiplier against its
+          // stored crash point and ends the duel run on a crash.
+          arenaDuelApi(source, { action: "duelOrbitProbe", duelId: duel.duelId, currentMultiplier: curMult })
+            .then((res) => {
+              if (res.crashed && phaseRef.current === "flying") {
+                if (res.duel) setActiveDuel(res.duel as ArcadeDuel);
+                setDuelFlight(false);
+                setPhase("crashed");
+                setMultiplier(curMult);
+                setResultBanner(`Crashed at ${curMult.toFixed(2)}x — duel score 0`);
+                sounds.playMineBlast();
+              }
+            })
+            .catch(() => undefined);
+        } else if (activeRoundRef.current) {
+          const rId = activeRoundRef.current;
+          orbitActionApi(source, { action: "probe", roundId: rId, currentMultiplier: curMult })
+            .then((res) => {
+              if (res.crashed && activeRoundRef.current === rId && phaseRef.current === "flying") {
+                activeRoundRef.current = null;
+                const crashPoint = Number(res.crashMultiplier || curMult);
+                if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
+                setRecentCrashPoints((prev) => [crashPoint, ...prev].slice(0, 8));
+                setCurrentProof({
+                  roundId: rId,
+                  serverSeedHash: String(res.serverSeedHash || ""),
+                  serverSeed: String(res.serverSeed || ""),
+                  clientSeed: String(res.clientSeed || clientSeed),
+                  nonce: Number(res.nonce || 0),
+                  crashMultiplier: crashPoint,
+                  won: false,
+                  payout: 0,
+                });
+                setPhase("crashed");
+                setMultiplier(crashPoint);
+                setResultBanner(`Crashed at ${crashPoint.toFixed(2)}x`);
+                sounds.playMineBlast();
+              }
+            })
+            .catch(() => undefined);
+        }
       }
 
       raf = window.requestAnimationFrame(tick);
@@ -424,6 +487,19 @@ export function OrbitCrash3D({
 
   const handleLaunch = async () => {
     if (busy || phase === "flying") return;
+    // Duel flight: no solo commit — the duel wager was already staked at
+    // create/join, and the crash point lives server-side.
+    if (activeDuel && activeDuel.status === "active") {
+      setDuelFlight(true);
+      settlingRef.current = false;
+      multRef.current = 1.0;
+      setMultiplier(1.0);
+      setResultBanner("");
+      flightStartRef.current = performance.now();
+      sounds.playRocketLaunch();
+      setPhase("flying");
+      return;
+    }
     if (wager < 10 || wager > profile.coins) {
       onNotify("Not enough Arcade Coins for that wager.");
       return;
@@ -581,16 +657,16 @@ export function OrbitCrash3D({
             className="btn-cashout-lg"
             onClick={() => void settleCashout(multRef.current)}
           >
-            <Flame size={18} aria-hidden="true" /> Cash Out ({Math.round(wager * multiplier)} Coins)
+            <Flame size={18} aria-hidden="true" /> {duelFlight ? `Cash Out Duel (${multiplier.toFixed(2)}x)` : `Cash Out (${Math.round(wager * multiplier)} Coins)`}
           </button>
         ) : (
           <button
             type="button"
             className="btn-launch-lg"
-            disabled={busy || wager > profile.coins}
+            disabled={busy || (!(activeDuel && activeDuel.status === "active") && wager > profile.coins)}
             onClick={handleLaunch}
           >
-            <Rocket size={18} aria-hidden="true" /> {busy ? "Committing…" : `Launch Ship (${wager} Coins)`}
+            <Rocket size={18} aria-hidden="true" /> {busy ? "Committing…" : activeDuel && activeDuel.status === "active" ? "Launch Duel Flight" : `Launch Ship (${wager} Coins)`}
           </button>
         )}
       </div>
@@ -600,13 +676,16 @@ export function OrbitCrash3D({
         gameType="orbit"
         profile={profile}
         botUsername={botUsername}
-        activePlayScore={phase === "cashed" ? multiplier : phase === "crashed" ? 0 : null}
-        playScoreLabel="Mult"
         onProfileUpdate={onProfileUpdate}
+        onActiveDuelChange={(duel) => setActiveDuel(duel)}
         onDuelStarted={(duel) => {
-          setClientSeed(`duel_${duel.seed}`);
+          setActiveDuel(duel);
           setPhase("idle");
-          onNotify(`Orbit 1v1 Duel Ready (${duel.wager} Coin stake)! Launch & cash out to submit your multiplier.`);
+          onNotify(
+            duel.status === "active"
+              ? `Orbit 1v1 Duel Ready (${duel.wager} Coin stake)! Launch & cash out — your multiplier is recorded automatically.`
+              : `Orbit 1v1 Duel created (${duel.wager} Coin stake)! Waiting for your rival to join.`
+          );
         }}
         onNotify={onNotify}
       />

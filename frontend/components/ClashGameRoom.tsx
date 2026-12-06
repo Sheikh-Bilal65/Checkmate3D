@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Bomb,
   Coins,
@@ -28,7 +28,7 @@ import { StarsShopPanel } from "@/components/shop/StarsShopPanel";
 import { getInitialSession, type ApiSource } from "@/lib/api";
 import { MISSIONS } from "@/lib/progression";
 import { sounds } from "@/lib/sound";
-import { buildShareLink, getStartParam, getTelegramWebApp, type CatalogItem, type PlayerProfile } from "@/lib/telegram";
+import { buildShareLink, getStartParam, getTelegramWebApp, hideBackButton, setupBackButton, type CatalogItem, type PlayerProfile } from "@/lib/telegram";
 
 type PrimaryTab = "chess" | "orbit" | "mines" | "pulse" | "quests" | "ranks" | "shop";
 
@@ -38,6 +38,8 @@ export function ClashGameRoom() {
   const [catalog, setCatalog] = useState<CatalogItem[]>([]);
   const [botUsername, setBotUsername] = useState("");
   const [activeTab, setActiveTab] = useState<PrimaryTab>("chess");
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const tabHistoryRef = useRef<PrimaryTab[]>([]);
   const [shopCategory, setShopCategory] = useState<string>("all");
   const [initialMatchId, setInitialMatchId] = useState<string | undefined>(undefined);
   const [fairnessProof, setFairnessProof] = useState<OrbitProof | null>(null);
@@ -56,13 +58,50 @@ export function ClashGameRoom() {
   }, [toast]);
 
   const refreshProfile = useCallback(async () => {
-    const startParam = getStartParam();
-    const session = await getInitialSession(startParam);
-    setSource(session.source);
-    setProfile(session.profile);
-    setCatalog(session.catalog);
-    setBotUsername(session.botUsername);
+    try {
+      const startParam = getStartParam();
+      const session = await getInitialSession(startParam);
+      // A Telegram failure no longer silently loads a local profile:
+      // getInitialSession returns an error and no profile, and we show an
+      // explicit error screen with Retry instead.
+      if (session.error || !session.profile) {
+        setSessionError(session.error || "Could not load your Telegram profile.");
+        setProfile(null);
+        return;
+      }
+      setSessionError(null);
+      setSource(session.source);
+      setProfile(session.profile);
+      setCatalog(session.catalog);
+      setBotUsername(session.botUsername);
+    } catch (err) {
+      setSessionError(err instanceof Error ? err.message : "Could not load your profile.");
+      setProfile(null);
+    }
   }, []);
+
+  // Tab navigation with history for the Telegram BackButton: going back
+  // returns to the previous tab, and the button hides at the root tab.
+  const goToTab = useCallback((tab: PrimaryTab) => {
+    if (tab === activeTab) return;
+    tabHistoryRef.current.push(activeTab);
+    setActiveTab(tab);
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (activeTab === "chess" && tabHistoryRef.current.length === 0) {
+      hideBackButton();
+      return;
+    }
+    return setupBackButton(() => {
+      const prev = tabHistoryRef.current.pop();
+      if (prev) {
+        setActiveTab(prev);
+        return true;
+      }
+      return false;
+    });
+  }, [activeTab]);
 
   useEffect(() => {
     const tg = getTelegramWebApp();
@@ -108,8 +147,8 @@ export function ClashGameRoom() {
 
   const handleOpenShop = useCallback((cat = "all") => {
     setShopCategory(cat === "feature" ? "vip" : cat);
-    setActiveTab("shop");
-  }, []);
+    goToTab("shop");
+  }, [goToTab]);
 
   const handleShareReferral = () => {
     if (!profile) return;
@@ -124,6 +163,20 @@ export function ClashGameRoom() {
       void navigator.clipboard.writeText(`${text} ${link}`).then(() => notify("Referral invite link copied!"));
     }
   };
+
+  if (sessionError) {
+    return (
+      <div className="clash-loading-shell">
+        <div className="clash-loading-card" role="alert">
+          <p>Couldn&apos;t load your Telegram profile.</p>
+          <p className="text-muted">{sessionError}</p>
+          <button type="button" className="btn-primary-sm" onClick={() => void refreshProfile()}>
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   if (!profile) {
     return (
@@ -182,7 +235,7 @@ export function ClashGameRoom() {
           <button
             type="button"
             className={`hud-pill ${claimableMissionsCount > 0 ? "hud-quest-ready" : ""}`}
-            onClick={() => setActiveTab("quests")}
+            onClick={() => goToTab("quests")}
             title="Quests & Streak"
           >
             <Flame size={14} className="text-volt" aria-hidden="true" />
@@ -223,7 +276,7 @@ export function ClashGameRoom() {
               role="tab"
               aria-selected={selected}
               className={`game-tab ${selected ? "is-active" : ""}`}
-              onClick={() => setActiveTab(tab.id)}
+              onClick={() => goToTab(tab.id)}
             >
               <Icon size={15} aria-hidden="true" />
               <span>{tab.label}</span>
@@ -317,7 +370,10 @@ export function ClashGameRoom() {
 
       <footer className="clash-footer">
         <span>
-          <ShieldCheck size={14} aria-hidden="true" /> Free-play Arcade Coins • Provably Fair SHA-256 • Server-Validated Chess
+          <ShieldCheck size={14} aria-hidden="true" />{" "}
+          {source === "local"
+            ? "Local demo — does not sync. Outcomes are generated on this device."
+            : "Free-play Arcade Coins • Provably Fair SHA-256 • Server-Validated Chess"}
         </span>
         <span>{source === "telegram" ? "Synced via Telegram Serverless" : "Local Multi-Tab Web Account Mode"}</span>
       </footer>

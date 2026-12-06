@@ -11,7 +11,8 @@
     "frontend:build": "npm run build --workspace=frontend",
     "frontend:lint": "npm run lint --workspace=frontend",
     "telegram:login": "tgcloud login",
-    "telegram:deploy": "npm run frontend:build && tgcloud push",
+    "telegram:deploy": "npm run frontend:build && tgcloud push && tgcloud migrate",
+    "telegram:verify": "node -e \"console.log('Post-deploy smoke check: open the Mini App URL from tgcloud push output, confirm /play loads, a Stars test purchase fulfils, and MINI_APP_URL in tgcloud/lib/config.js matches the printed URL — see docs/DEPLOY_CHECKLIST.md')\"",
     "telegram:migrate": "tgcloud migrate",
     "telegram:status": "tgcloud status"
   },

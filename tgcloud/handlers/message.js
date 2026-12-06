@@ -18,7 +18,12 @@ export default async function (message) {
   const chatId = message?.chat?.id;
   if (!chatId) return;
 
-  // 1. Fulfill Telegram Stars payment updates first (strict idempotency via charge_id)
+  // 1. Fulfill Telegram Stars payment updates first (strict idempotency via charge_id).
+  // Cross-checks before fulfilment: the payment must be in Stars (XTR)
+  // and message.from.id must be present — the payer is the Telegram sender,
+  // never a userId taken from the (client-set) invoice payload. The
+  // currency is passed through to fulfillStarOrder, which re-checks the
+  // pending order (user / sku / amount / 1h expiry) before granting.
   if (message.successful_payment) {
     const payment = message.successful_payment;
     let payload = {};
@@ -28,24 +33,49 @@ export default async function (message) {
       payload = {};
     }
 
-    const userId = message.from?.id || payload.userId;
+    if (payment.currency !== 'XTR') {
+      await api.sendMessage({
+        chat_id: chatId,
+        text: `We received a payment in ${payment.currency || 'an unexpected currency'}, not Telegram Stars (XTR), so it could not unlock anything. Charge ID: ${payment.telegram_payment_charge_id}. Use /paysupport for help.`,
+      });
+      return;
+    }
+
+    const userId = message.from?.id;
+    if (!userId) {
+      await api.sendMessage({
+        chat_id: chatId,
+        text: `We received your payment (${payment.total_amount} Stars), charge ID: ${payment.telegram_payment_charge_id}, but could not identify the payer. Use /paysupport with the charge ID.`,
+      });
+      return;
+    }
+
     const result = await fulfillStarOrder({
       orderId: payload.orderId || '',
       userId,
       sku: payload.sku || '',
       chargeId: payment.telegram_payment_charge_id,
       starsAmount: payment.total_amount,
+      currency: payment.currency,
     });
 
-    if (result.ok) {
+    if (result.ok && !result.alreadyFulfilled) {
       await api.sendMessage({
         chat_id: chatId,
         text: `Payment confirmed (${payment.total_amount} Stars). Unlocked: ${result.item.title}! Open Checkmate3D to use it right away.\nReceipt ID: ${payment.telegram_payment_charge_id}`,
       });
-    } else {
+    } else if (result.ok && result.alreadyFulfilled) {
       await api.sendMessage({
         chat_id: chatId,
-        text: `We received your payment (${payment.total_amount} Stars), charge ID: ${payment.telegram_payment_charge_id}. Use /paysupport if anything did not unlock.`,
+        text: `Payment confirmed (${payment.total_amount} Stars), but this order was already unlocked — nothing was charged twice.\nReceipt ID: ${payment.telegram_payment_charge_id}`,
+      });
+    } else {
+      // Do NOT claim success: the payment arrived but fulfilment failed
+      // (unknown/expired/mismatched order). Support can resolve it from
+      // the charge ID; the user is told exactly that.
+      await api.sendMessage({
+        chat_id: chatId,
+        text: `We received your payment (${payment.total_amount} Stars), charge ID: ${payment.telegram_payment_charge_id}, but it could not be matched to an order (${result.reason || 'UNKNOWN'}), so nothing was unlocked yet. Use /paysupport with the charge ID and we will fix it.`,
       });
     }
     return;
@@ -101,7 +131,7 @@ export default async function (message) {
   if (command === '/terms') {
     await api.sendMessage({
       chat_id: chatId,
-      text: 'Checkmate3D is a free-to-play 3D chess & arcade Mini App. Arcade Coins and XP are strictly virtual game points with zero cash value and cannot be withdrawn or exchanged for money. Optional cosmetic themes and packs sold via Telegram Stars are digital goods governed by Telegram payment rules.',
+      text: 'Checkmate3D is a free-to-play 3D chess & arcade Mini App. Arcade Coins and XP are strictly virtual game points with zero cash value and cannot be withdrawn, exchanged for money, or used for real-money wagering — there is no wagering and no cash prizes. XP is earned only by playing; it cannot be bought (there is no paid XP). Optional cosmetic themes, frames and packs sold via Telegram Stars are digital goods governed by Telegram payment rules. VIP (Grandmaster Crown) is cosmetic only: a profile frame and leaderboard flair, with no XP bonus and no gameplay advantage.',
     });
     return;
   }

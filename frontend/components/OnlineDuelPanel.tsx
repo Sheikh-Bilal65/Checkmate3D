@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw, Share2, Swords, Trophy, Users } from "lucide-react";
 import { arenaDuelApi, type ApiSource } from "@/lib/api";
 import { buildShareLink, getTelegramWebApp, type ArcadeDuel, type PlayerProfile } from "@/lib/telegram";
@@ -10,11 +10,13 @@ interface OnlineDuelPanelProps {
   gameType: "mines" | "orbit" | "pulse";
   profile: PlayerProfile;
   botUsername?: string;
-  activePlayScore?: number | null;
-  playScoreLabel?: string;
   extraConfig?: Record<string, unknown>;
   onProfileUpdate: (p: PlayerProfile) => void;
   onDuelStarted?: (duel: ArcadeDuel) => void;
+  // Fired whenever the panel's active duel changes (create/join/select, or
+  // a lobby refresh that updates its status/scores), so the hosting game
+  // component can route play through the server-recorded duel actions.
+  onActiveDuelChange?: (duel: ArcadeDuel | null) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -25,11 +27,10 @@ export function OnlineDuelPanel({
   gameType,
   profile,
   botUsername = "",
-  activePlayScore = null,
-  playScoreLabel = "Score",
   extraConfig,
   onProfileUpdate,
   onDuelStarted,
+  onActiveDuelChange,
   onNotify,
 }: OnlineDuelPanelProps) {
   const [openDuels, setOpenDuels] = useState<ArcadeDuel[]>([]);
@@ -37,6 +38,19 @@ export function OnlineDuelPanel({
   const [activeDuel, setActiveDuel] = useState<ArcadeDuel | null>(null);
   const [stake, setStake] = useState(50);
   const [busy, setBusy] = useState(false);
+  const lastSentDuelRef = useRef("");
+
+  const updateActiveDuel = useCallback(
+    (duel: ArcadeDuel | null) => {
+      setActiveDuel(duel);
+      const key = duel ? JSON.stringify([duel.duelId, duel.status, duel.creatorScore, duel.challengerScore, duel.winnerId]) : "";
+      if (key !== lastSentDuelRef.current) {
+        lastSentDuelRef.current = key;
+        onActiveDuelChange?.(duel);
+      }
+    },
+    [onActiveDuelChange]
+  );
 
   const loadLobby = useCallback(() => {
     arenaDuelApi(source, { action: "lobby", gameType })
@@ -47,12 +61,12 @@ export function OnlineDuelPanel({
           setMyDuels(list);
           if (activeDuel) {
             const refreshed = list.find((d) => d.duelId === activeDuel.duelId);
-            if (refreshed) setActiveDuel(refreshed);
+            if (refreshed) updateActiveDuel(refreshed);
           }
         }
       })
       .catch(() => undefined);
-  }, [source, gameType, activeDuel]);
+  }, [source, gameType, activeDuel, updateActiveDuel]);
 
   useEffect(() => {
     loadLobby();
@@ -82,10 +96,10 @@ export function OnlineDuelPanel({
       const res = await arenaDuelApi(source, { action: "create", gameType, wager: stake, ...(extraConfig ?? {}) });
       if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
       const created = res.duel as ArcadeDuel;
-      setActiveDuel(created);
+      updateActiveDuel(created);
       onDuelStarted?.(created);
       loadLobby();
-      onNotify(`Online ${gameType.toUpperCase()} Duel created (${stake} Coins)! Play to lock your score.`);
+      onNotify(`Online ${gameType.toUpperCase()} Duel created (${stake} Coins)! Play the duel game — your score is recorded automatically.`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Could not create duel.");
     } finally {
@@ -99,35 +113,12 @@ export function OnlineDuelPanel({
       const res = await arenaDuelApi(source, { action: "join", gameType, duelId });
       if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
       const joined = res.duel as ArcadeDuel;
-      setActiveDuel(joined);
+      updateActiveDuel(joined);
       onDuelStarted?.(joined);
       loadLobby();
-      onNotify(`Joined ${joined.creatorName}'s ${joined.wager}-Coin Duel! Same seed active.`);
+      onNotify(`Joined ${joined.creatorName}'s ${joined.wager}-Coin Duel! Play the duel game — your score is recorded automatically.`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Could not join duel.");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleSubmitMyScore = async () => {
-    if (!activeDuel || activePlayScore === null) return;
-    setBusy(true);
-    try {
-      const res = await arenaDuelApi(source, { action: "submit", duelId: activeDuel.duelId, score: activePlayScore });
-      if (res.profile) onProfileUpdate(res.profile as PlayerProfile);
-      const updated = res.duel as ArcadeDuel;
-      setActiveDuel(updated);
-      loadLobby();
-      if (updated.status === "finished") {
-        if (updated.winnerId === profile.userId) onNotify(`Duel Victory! Won +${updated.wager * 2} Coins!`);
-        else if (updated.winnerId === 0) onNotify("Duel tied! Stakes refunded.");
-        else onNotify("Opponent beat your duel score.");
-      } else {
-        onNotify(`Locked score (${activePlayScore}). Waiting for opponent!`);
-      }
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : "Could not submit duel score.");
     } finally {
       setBusy(false);
     }
@@ -146,10 +137,6 @@ export function OnlineDuelPanel({
     }
   };
 
-  const mySubmitted = activeDuel
-    ? (activeDuel.creatorId === profile.userId ? activeDuel.creatorScore >= 0 : activeDuel.challengerScore >= 0)
-    : false;
-
   return (
     <div className="duel-panel">
       <div className="duel-panel-head">
@@ -160,6 +147,10 @@ export function OnlineDuelPanel({
           <RefreshCw size={12} aria-hidden="true" /> Sync Lobby
         </button>
       </div>
+
+      <p className="duel-auto-note">
+        Scores are recorded automatically as you play the duel game (mines reveals, orbit cashout, pulse taps) — there is nothing to submit.
+      </p>
 
       <div className="duel-create-row">
         <div className="chip-row">
@@ -191,11 +182,6 @@ export function OnlineDuelPanel({
                 <Share2 size={12} /> Share
               </button>
             )}
-            {!mySubmitted && activeDuel.status !== "finished" && activePlayScore !== null && (
-              <button type="button" className="btn-primary-sm" disabled={busy} onClick={() => void handleSubmitMyScore()}>
-                Submit {playScoreLabel}: {activePlayScore}
-              </button>
-            )}
             {activeDuel.status === "finished" && (
               <span className="accuracy-chip">
                 <Trophy size={12} />{" "}
@@ -224,7 +210,7 @@ export function OnlineDuelPanel({
         <div className="duel-list">
           <span className="control-label">Your Recent Duels</span>
           {myDuels.slice(0, 3).map((d) => (
-            <button key={d.duelId} type="button" className="pvp-item" onClick={() => setActiveDuel(d)}>
+            <button key={d.duelId} type="button" className="pvp-item" onClick={() => updateActiveDuel(d)}>
               <span>{d.creatorName} vs {d.challengerName} ({d.wager * 2} Pot)</span>
               <small>{d.status === "finished" ? (d.winnerId === profile.userId ? "Won" : "Done") : "Open"}</small>
             </button>
