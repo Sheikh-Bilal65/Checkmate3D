@@ -28,14 +28,14 @@ import {
 import { utcDay } from './profile.js';
 import { SEASON_ID } from './config.js';
 
-// Season S1: 6 weeks, Mon 2026-12-07 00:00 UTC – Mon 2027-01-18 00:00 UTC.
+// Season S1: 6 weeks, Mon 2026-12-14 00:00 UTC – Mon 2027-01-25 00:00 UTC.
 // To start the next season, bump SEASON_ID in tgcloud/lib/config.js and
 // these dates, and add the new pass SKU to tgcloud/lib/catalog.js. Season
 // XP is per-season (see awardSeasonXp / ensureSeasonXp): a new SEASON_ID
 // resets everyone's seasonXp to 0 on first award/load.
 export const SEASON_NAME = 'Season 1 — Crown Rising';
-export const SEASON_START_ISO = '2026-12-07T00:00:00Z';
-export const SEASON_END_ISO = '2027-01-18T00:00:00Z';
+export const SEASON_START_ISO = '2026-12-14T00:00:00Z';
+export const SEASON_END_ISO = '2027-01-25T00:00:00Z';
 export const SEASON_START_SEC = Math.floor(Date.parse(SEASON_START_ISO) / 1000);
 export const SEASON_END_SEC = Math.floor(Date.parse(SEASON_END_ISO) / 1000);
 export const SEASON_TIER_XP = 100;

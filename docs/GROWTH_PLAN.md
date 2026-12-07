@@ -39,7 +39,7 @@ arcade together. Head-on classical chess cannot be beaten — do not try.
 - [ ] Stars test purchase — charge ID: ____ ; fulfilment confirmed
 - [ ] Smoke tests in `docs/DEPLOY_CHECKLIST.md` all pass
 - [ ] Analytics + error monitoring added (see §6 — none exists yet)
-- [ ] Season 1 live: 2026-12-07 → 2027-01-18 UTC, 30 tiers, pass 199 Stars
+- [ ] Season 1 live: 2026-12-14 → 2027-01-25 UTC, 30 tiers, pass 199 Stars
 
 ## 3. Viral / retention loops — what exists, what does not
 
@@ -73,7 +73,7 @@ joins/week from links, not from Bilal posting.
 **Phase 2 — Events (Weeks 5–8).** Run the weekly tournament as an event:
 announce it Monday, post standings Friday, crown the winner Sunday in
 the group. Run one referral contest tied to Season 1 ending
-2027-01-18. Success = tournament entries grow week over week without
+2027-01-25. Success = tournament entries grow week over week without
 Bilal re-inviting the same people.
 
 **Phase 3 — Paid / creators (only after Phase 2 retention is proven).**

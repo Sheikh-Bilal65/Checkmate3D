@@ -54,8 +54,8 @@
 
 ## Seasons, tournaments and matchmaking (P1)
 
-- Season 1 (`SEASON_ID = 'S1'` in `tgcloud/lib/config.js`): 2026-12-07
-  00:00 UTC – 2027-01-18 00:00 UTC, 30 tiers, 100 season XP per tier.
+- Season 1 (`SEASON_ID = 'S1'` in `tgcloud/lib/config.js`): 2026-12-14
+  00:00 UTC – 2027-01-25 00:00 UTC, 30 tiers, 100 season XP per tier.
   Season XP is separate from lifetime XP and is only ever added by the
   server (`awardSeasonXp` in `tgcloud/lib/seasons.js`), called after a
   server-validated reward — never from a client-supplied number.
