@@ -40,7 +40,7 @@ or charge ID — leave a blank empty until it is real.
 - [ ] Open the Mini App from the bot (`/play`) — loads
 - [ ] Play a bot game (AI ladder) — moves validate, result pays once
 - [ ] Play a PvP quickMatch — 25-coin stake deducted, Elo-banded join (band widens +100 per 30s waited, caps ±600)
-- [ ] Season tab — Season 1 (2026-12-07 → 2027-01-18 UTC) loads, tier progress matches server season XP, daily missions show server progress
+- [ ] Season tab — Season 1 (2026-12-14 → 2027-01-25 UTC) loads, tier progress matches server season XP, daily missions show server progress
 - [ ] Season pass — Stars purchase of `pass_season_s1` (199 Stars) grants the premium track; premium tier claims pay cosmetic items/coins only, never XP
 - [ ] Tournament tab — register free, win a rated PvP game, standings show points (win 3 / draw 1); prize claim is only after the week ends
 - [ ] Rematch — after a finished PvP game, offer + accept within 60s creates a new match with colours swapped and a fresh 25-coin stake each
